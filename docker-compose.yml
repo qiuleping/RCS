@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: rcs-postgres
+    environment:
+      POSTGRES_USER: rcs
+      POSTGRES_PASSWORD: rcs
+      POSTGRES_DB: rcs
+      TZ: Asia/Shanghai
+    ports:
+      - "5432:5432"
+    volumes:
+      - rcs-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rcs -d rcs"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: rcs-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "no", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # 可选：MQTT Broker。未启用时 rcs-vgw 使用 Redis Stream + 内置模拟器（RCS_VGW_MODE=sim）。
+  # mosquitto:
+  #   image: eclipse-mosquitto:2
+  #   ports: ["1883:1883"]
+
+volumes:
+  rcs-pg-data:
