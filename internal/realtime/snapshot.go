@@ -61,6 +61,18 @@ func AppendRT(ctx context.Context, c *redis.Client, env string, ev Event, maxLen
 		Values: map[string]any{"event": string(raw), "type": ev.Type}}).Err()
 }
 
+// CursorValid 判断续传游标是否仍在 Stream 保留窗口内；早于起点时应回退快照（api-contract 6.4）。
+func CursorValid(ctx context.Context, c *redis.Client, env, mapID, since string) bool {
+	if since == "" {
+		return false
+	}
+	info, err := c.XInfoStream(ctx, rdb.RTStreamKey(env, mapID)).Result()
+	if err != nil || info.FirstEntry.ID == "" {
+		return false
+	}
+	return since >= info.FirstEntry.ID
+}
+
 // ReadSince 供轮询兜底：XRANGE 读取 since 之后的事件。
 func ReadSince(ctx context.Context, c *redis.Client, env, mapID, since string, limit int64) ([]Event, error) {
 	if limit <= 0 || limit > 500 {

@@ -22,8 +22,15 @@ func (s *Scheduler) dispatch(ctx context.Context, rt *mapRuntime, now time.Time)
 	s.mu.Lock()
 	candidates := make([]algo.VehicleSnapshot, 0, 64)
 	for id, v := range rt.Vehicles {
-		if v.TaskID != "" || v.Status == "offline" || v.Status == "error" || v.Status == "manual" || v.Status == "charging" {
+		if v.TaskID != "" || v.Status == "offline" || v.Status == "error" || v.Status == "manual" {
 			continue
+		}
+		if v.Status == "charging" {
+			// 机会充电可被任务打断（CH-5/CHG-001 判据 2）
+			cs := rt.Charging[id]
+			if cs == nil || cs.Queued || !cs.Interruptible {
+				continue
+			}
 		}
 		if v.Battery > 0 && v.Battery < 15 {
 			continue
@@ -40,6 +47,12 @@ func (s *Scheduler) dispatch(ctx context.Context, rt *mapRuntime, now time.Time)
 	for _, wt := range tasks {
 		first := wt.Actions[0]
 		last := wt.Actions[len(wt.Actions)-1]
+		// 区域容量准入：目标区域满时排队并给出等待原因（REQ-ARE-002）
+		if area := areaOf(rt.Graph, first.Station); area != "" && s.areaFull(rt, area) {
+			s.Store.SetTaskWaitReason(ctx, wt.TaskID, "等待区域容量（"+area+"）")
+			continue
+		}
+		s.Store.ClearTaskWaitReason(ctx, wt.TaskID)
 		filtered := make([]algo.VehicleSnapshot, 0, len(candidates))
 		for _, c := range candidates {
 			if wt.MachineType != "" && c.TypeCode != wt.MachineType {
@@ -79,6 +92,9 @@ func (s *Scheduler) dispatch(ctx context.Context, rt *mapRuntime, now time.Time)
 		if rv == nil || rv.TaskID != "" {
 			continue
 		}
+		if rv.Status == "charging" && !s.interruptCharging(ctx, rt, out.VehicleID) {
+			continue
+		}
 		task, err := s.Store.TransitionTask(ctx, store.TransitionInput{TaskID: wt.TaskID, From: domain.TaskWait, To: domain.TaskDispatch,
 			Source: "system", Operator: "dispatch-default/1.0.0", Reason: out.Reason, VehicleID: out.VehicleID,
 			CurrentStation: first.Station, CurrentLayer: first.Layer})
@@ -100,12 +116,6 @@ func (s *Scheduler) dispatch(ctx context.Context, rt *mapRuntime, now time.Time)
 		s.Store.InsertDispatchLog(ctx, in.Meta.CycleID, wt.TaskID, out.VehicleID, "dispatch-nearest", len(filtered),
 			map[string]any{"ranked": out.Ranked}, "assigned", out.Reason, int(time.Since(start).Milliseconds()))
 		_ = s.Store.StartAction(ctx, wt.TaskID, 1)
-		s.publishOrder(ctx, rt, out.VehicleID, wt.TaskID, 1, first.Station)
-		s.mu.Lock()
-		rts.Ordered = true
-		rts.OrderAt = time.Now()
-		rts.Seq = 1
-		s.mu.Unlock()
 		targetStatus := domain.TaskLoad
 		if first.Type == "unload" {
 			targetStatus = domain.TaskUnload
@@ -117,6 +127,9 @@ func (s *Scheduler) dispatch(ctx context.Context, rt *mapRuntime, now time.Time)
 			s.mu.Lock()
 			rts.Task = *moved
 			s.mu.Unlock()
+		}
+		if !s.issueOrder(ctx, rt, rts, 1, actions[0], rv) {
+			s.Logger.Info("派单后路径规划未就绪，等待重试", "taskId", wt.TaskID)
 		}
 		// 从候选集中移除已分配车辆，避免同一轮重复派单
 		for i := range candidates {
@@ -133,6 +146,37 @@ func reasonOf(out *algo.DispatchOutput) string {
 		return "无输出"
 	}
 	return out.Reason
+}
+
+// areaOf 返回站点所属区域（区域容量准入用）。
+func areaOf(g *space.Graph, stationID string) string {
+	if st, ok := g.Station(stationID); ok {
+		return st.AreaID
+	}
+	return ""
+}
+
+// areaFull 判断目标区域是否达到容量上限（REQ-ARE-002）。
+func (s *Scheduler) areaFull(rt *mapRuntime, areaID string) bool {
+	capacity := 0
+	for i := range rt.Graph.Areas {
+		if rt.Graph.Areas[i].AreaID == areaID {
+			capacity = rt.Graph.Areas[i].Capacity
+			break
+		}
+	}
+	if capacity <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, v := range rt.Vehicles {
+		if v.Pos.AreaID == areaID {
+			count++
+		}
+	}
+	return count >= capacity
 }
 
 func findVehicle(rt *mapRuntime, id string) *runtimeVehicle {

@@ -110,6 +110,13 @@ func (s *Server) Handler() http.Handler {
 		},
 		func(ctx context.Context, ticket string) (string, error) {
 			return realtime.ConsumeTicket(ctx, s.Store.RDB, s.Cfg.Env, ticket)
+		},
+		func(ctx context.Context, mapID, since string) ([]realtime.Event, bool, error) {
+			if !realtime.CursorValid(ctx, s.Store.RDB, s.Cfg.Env, mapID, since) {
+				return nil, false, nil
+			}
+			events, err := realtime.ReadSince(ctx, s.Store.RDB, s.Cfg.Env, mapID, since, 500)
+			return events, err == nil, err
 		}, s.Logger)
 	root.Handle("GET /ws/v1", ws)
 

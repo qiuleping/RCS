@@ -112,6 +112,39 @@ func (s *Scheduler) handleTelemetry(ctx context.Context, mapID, raw string) {
 		}
 		s.mu.Unlock()
 
+	case "vehicle.node_reached":
+		// 分段执行回执：逐节点推进车辆位置；到达换层厅位时自动启动乘梯流程（FLR-002）。
+		vid := strValue(env.Payload, "vehicleId")
+		taskID := strValue(env.Payload, "taskId")
+		station := strValue(env.Payload, "station")
+		layer := intValue(env.Payload, "layer")
+		s.mu.Lock()
+		rt := s.maps[mapID]
+		if rt != nil {
+			if rv, ok := rt.Vehicles[vid]; ok && station != "" {
+				if st, ok := rt.Graph.Station(station); ok {
+					rv.Pos.X, rv.Pos.Y, rv.Pos.Yaw = st.X, st.Y, st.Yaw
+					rv.Pos.StationID, rv.Pos.FloorID, rv.Pos.AreaID = st.StationID, st.FloorID, st.AreaID
+				} else if layer > 0 {
+					rv.Pos.StationID, rv.Pos.FloorID = station, layer
+				}
+			}
+		}
+		s.mu.Unlock()
+		if rt != nil && taskID != "" {
+			s.maybeStartElevator(ctx, rt, taskID, vid, station)
+		}
+
+	case "elevator.phase":
+		s.handleElevatorPhase(ctx, mapID, env.Payload)
+
+	case "order.ack":
+		orderID := strValue(env.Payload, "orderId")
+		state := strValue(env.Payload, "state")
+		if orderID != "" && state != "" {
+			s.Store.UpdateVehicleOrderState(ctx, orderID, state, "")
+		}
+
 	case "vehicle.command":
 		commandID := strValue(env.Payload, "commandId")
 		vid := strValue(env.Payload, "vehicleId")

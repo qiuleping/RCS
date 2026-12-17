@@ -50,6 +50,7 @@ type runtimeTask struct {
 	PlanRetry  time.Time
 	PlanReason string
 	OrderSeq   int
+	OrderUpdate int
 }
 
 type lockOwner struct {
@@ -59,10 +60,17 @@ type lockOwner struct {
 }
 
 type chargeState struct {
-	SessionID string
-	ChargerID string
-	Until     time.Time
-	Target    int
+	SessionID     string
+	ChargerID     string
+	VehicleID     string
+	Trigger       string
+	Until         time.Time
+	Target        int
+	BatteryKWh    float64
+	Interruptible bool
+	Queued        bool
+	StartedAt     time.Time
+	RequestedAt   time.Time
 }
 
 type mapRuntime struct {
@@ -84,6 +92,7 @@ type mapRuntime struct {
 	LastFlush    time.Time
 	LastArea     time.Time
 	LastTrip     time.Time
+	LastConfig   time.Time
 	AreaState    map[string]string
 	ElevatorState map[string]string
 }
@@ -98,6 +107,12 @@ type Scheduler struct {
 
 	mu   sync.Mutex
 	maps map[string]*mapRuntime
+
+	// tripMu 保护乘梯流程状态（与 s.mu 分离，避免持锁做 DB/流操作）。
+	tripMu sync.Mutex
+
+	cfgMu      sync.RWMutex
+	runtimeCfg map[string]any
 
 	// 插件名（来自 algo_plugin 配置）
 	PluginDispatch, PluginPlan, PluginTraffic, PluginCharging string
@@ -272,6 +287,17 @@ func (s *Scheduler) tickSlow(ctx context.Context) {
 			if state, err := s.Store.ElevatorStates(ctx, rt.Graph.MapID); err == nil {
 				rt.ElevatorState = state
 			}
+			if elevators, err := s.Store.ListElevatorRuntime(ctx, rt.Graph.MapID); err == nil {
+				rt.Elevators = elevators
+			}
+		}
+		if now.Sub(rt.LastTrip) >= 500*time.Millisecond {
+			rt.LastTrip = now
+			s.elevatorTick(ctx, rt, now)
+		}
+		if now.Sub(rt.LastConfig) >= 10*time.Second {
+			rt.LastConfig = now
+			s.reloadConfig(ctx)
 		}
 		if now.Sub(rt.LastCharge) >= 5*time.Second {
 			rt.LastCharge = now

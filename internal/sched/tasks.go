@@ -29,35 +29,38 @@ func (s *Scheduler) advanceTasks(ctx context.Context, rt *mapRuntime, now time.T
 			continue
 		}
 		action := t.Actions[seq-1]
+		rv := rt.veh(t.VehicleID)
+		if rv == nil {
+			continue
+		}
 		if !t.Ordered || t.Seq != seq {
 			_ = s.Store.StartAction(ctx, t.Task.ID, seq)
-			s.publishOrder(ctx, rt, t.VehicleID, t.Task.ID, seq, action.Station)
-			s.mu.Lock()
-			t.Ordered = true
-			t.Seq = seq
-			t.OrderAt = now
-			t.ArrivedAt = time.Time{}
-			s.mu.Unlock()
+			if !s.issueOrder(ctx, rt, t, seq, action, rv) {
+				continue
+			}
 		}
 
 		arrived := !t.ArrivedAt.IsZero()
 		if !arrived {
-			if rv := rt.veh(t.VehicleID); rv != nil {
-				if rv.Pos.StationID == action.Station || near(rt, rv.Pos, action.Station, 1.2) {
-					s.mu.Lock()
-					t.ArrivedAt = now
-					s.mu.Unlock()
-					arrived = true
-				}
+			if rv.Pos.StationID == action.Station || near(rt, rv.Pos, action.Station, 1.2) {
+				s.mu.Lock()
+				t.ArrivedAt = now
+				s.mu.Unlock()
+				arrived = true
 			}
 		}
 
 		if arrived && now.Sub(t.ArrivedAt) >= 1200*time.Millisecond {
-			_ = s.Store.FinishAction(ctx, t.Task.ID, seq)
 			s.mu.Lock()
-			t.Actions[seq-1].Status = "done"
+			if seq <= len(t.Actions) {
+				t.Actions[seq-1].Status = "done"
+			}
 			t.Ordered = false
+			t.Plan = nil
+			t.PlanFails = 0
+			t.OrderUpdate++
 			s.mu.Unlock()
+			_ = s.Store.FinishAction(ctx, t.Task.ID, seq)
 
 			next := firstPending(t.Actions)
 			if next == 0 {
@@ -76,20 +79,26 @@ func (s *Scheduler) advanceTasks(ctx context.Context, rt *mapRuntime, now time.T
 				s.move(ctx, t, domain.TaskUnload, "取货完成，前往放货位")
 			}
 			_ = s.Store.StartAction(ctx, t.Task.ID, next)
-			s.publishOrder(ctx, rt, t.VehicleID, t.Task.ID, next, t.Actions[next-1].Station)
-			s.mu.Lock()
-			t.Ordered = true
-			t.Seq = next
-			t.OrderAt = now
-			t.ArrivedAt = time.Time{}
-			s.mu.Unlock()
+			if !s.issueOrder(ctx, rt, t, next, t.Actions[next-1], rv) {
+				continue
+			}
 			continue
 		}
 
-		if t.Ordered && now.Sub(t.OrderAt) > 90*time.Second {
+		// 乘梯流程进行中或等待规划重试时不判动作超时，避免电梯/规划抖动导致任务失败。
+		if !t.Ordered || s.tripActive(rt, t.VehicleID) {
+			continue
+		}
+		if now.Sub(t.OrderAt) > 120*time.Second {
 			s.failTask(ctx, rt, t, fmt.Sprintf("动作 %d（%s）执行超时", seq, action.Type))
 		}
 	}
+}
+
+func (s *Scheduler) tripActive(rt *mapRuntime, vehicleID string) bool {
+	s.tripMu.Lock()
+	defer s.tripMu.Unlock()
+	return rt.TripByVehicle[vehicleID] != nil
 }
 
 func (s *Scheduler) move(ctx context.Context, t *runtimeTask, to, reason string) bool {
@@ -99,7 +108,9 @@ func (s *Scheduler) move(ctx context.Context, t *runtimeTask, to, reason string)
 		s.Logger.Warn("任务状态推进失败", "taskId", t.Task.ID, "from", t.Task.Status, "to", to, "err", err)
 		return false
 	}
+	s.mu.Lock()
 	t.Task = *task
+	s.mu.Unlock()
 	return true
 }
 
@@ -126,7 +137,9 @@ func (s *Scheduler) failTask(ctx context.Context, rt *mapRuntime, t *runtimeTask
 		task, err := s.Store.TransitionTask(ctx, store.TransitionInput{TaskID: t.Task.ID, From: t.Task.Status, To: domain.TaskFailed,
 			Source: "system", Operator: "rcs-sched", Reason: reason, FailReason: reason, VehicleID: t.VehicleID})
 		if err == nil {
+			s.mu.Lock()
 			t.Task = *task
+			s.mu.Unlock()
 		} else {
 			s.Logger.Warn("任务置失败失败", "taskId", t.Task.ID, "err", err)
 		}

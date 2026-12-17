@@ -152,6 +152,11 @@ func (g *Gateway) handleCommand(ctx context.Context, mapID, raw string) {
 		v.Status = "charging"
 		v.ChargeTo = intNum(env.Payload["targetSoc"])
 		v.Target = ""
+	case "vehicle.charge_stop":
+		v.Status = "idle"
+		v.ChargeTo = 0
+		v.Target = ""
+		v.TaskID = ""
 	case "vehicle.status":
 		st := str(env.Payload, "status")
 		if st != "" {

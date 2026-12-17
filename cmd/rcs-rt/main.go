@@ -50,6 +50,13 @@ func main() {
 		func(ctx context.Context, mapID string) (*realtime.Snapshot, error) { return realtime.BuildSnapshot(ctx, st, mapID) },
 		func(ctx context.Context, ticket string) (string, error) {
 			return realtime.ConsumeTicket(ctx, rdbClient, cfg.Env, ticket)
+		},
+		func(ctx context.Context, mapID, since string) ([]realtime.Event, bool, error) {
+			if !realtime.CursorValid(ctx, rdbClient, cfg.Env, mapID, since) {
+				return nil, false, nil
+			}
+			events, err := realtime.ReadSince(ctx, rdbClient, cfg.Env, mapID, since, 500)
+			return events, err == nil, err
 		}, logger))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
