@@ -79,7 +79,8 @@ INSERT INTO rcs.config_item (scope, key, value, value_type, min_value, max_value
   ('global', 'charge.targetSOC', '95'::jsonb, 'int', 50, 100, 'system'),
   ('global', 'callback.maxAttempts', '8'::jsonb, 'int', 1, 20, 'system'),
   ('global', 'ratelimit.extTps', '50'::jsonb, 'int', 1, 500, 'system'),
-  ('global', 'retention.taskMonths', '12'::jsonb, 'int', 1, 60, 'system')
+  ('global', 'retention.taskMonths', '12'::jsonb, 'int', 1, 60, 'system'),
+  ('global', 'path.cacheTTLSec', '5'::jsonb, 'int', 1, 60, 'system')
 ON CONFLICT (scope, key) DO NOTHING;
 
 -- 告警规则（NET-003 分级）
@@ -99,7 +100,7 @@ INSERT INTO rcs.algo_plugin (kind, name, version, params, updated_by) VALUES
   ('dispatch', 'dispatch-nearest', '1.0.0',
    '{"etaWeight":1.0,"queueWeight":0.3,"batteryWeight":0.2,"idleWeight":0.1,"areaBalanceWeight":0.2,"idleCapSec":300,"minBattery":15}'::jsonb, 'system'),
   ('path_planner', 'plan-hierarchical-astar', '1.0.0',
-   '{"lengthWeight":1.0,"timeWeight":1.0,"roadClassWeight":0.5,"congestionWeight":0.8,"turnWeight":0.3,"elevatorWaitWeight":1.0,"reverseWeight":5.0,"maxDetourRatio":1.5,"cacheTTLSec":5}'::jsonb, 'system'),
+   '{"lengthWeight":1.0,"timeWeight":1.0,"roadClassWeight":0.5,"congestionWeight":0.8,"turnWeight":0.3,"elevatorWaitWeight":1.0,"reverseWeight":5.0,"maxDetourRatio":1.5}'::jsonb, 'system'),
   ('traffic', 'traffic-priority-fifo', '1.0.0',
    '{"priorityAgingSec":60,"maxLeaseMs":5000,"junctionExclusive":true,"oneWayEnforced":true,"maxWaitBeforeRollbackMs":60000,"deadlockCheckCycles":5,"retryBackoffMs":300}'::jsonb, 'system'),
   ('charging', 'charge-threshold', '1.0.0',
