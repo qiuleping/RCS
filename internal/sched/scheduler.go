@@ -45,6 +45,11 @@ type runtimeTask struct {
 	ArrivedAt  time.Time
 	VehicleID  string
 	LastEvent  time.Time
+	Plan       *algo.PlanOutput
+	PlanFails  int
+	PlanRetry  time.Time
+	PlanReason string
+	OrderSeq   int
 }
 
 type lockOwner struct {
@@ -68,11 +73,17 @@ type mapRuntime struct {
 	Locks      map[string]lockOwner
 	Chargers   []store.Resource
 	Charging   map[string]*chargeState
+	Elevators  []store.ElevatorRuntime
+	Trips      map[string]*tripState
+	TripByVehicle map[string]*tripState
+	ElevatorQueue []*tripState
+	ChargeQueue []*chargeState
 	LastDispatch time.Time
 	LastTraffic  time.Time
 	LastCharge   time.Time
 	LastFlush    time.Time
 	LastArea     time.Time
+	LastTrip     time.Time
 	AreaState    map[string]string
 	ElevatorState map[string]string
 }
@@ -164,7 +175,8 @@ func (s *Scheduler) loadMaps(ctx context.Context) error {
 			continue
 		}
 		rt := &mapRuntime{Graph: g, Version: ver, Vehicles: map[string]*runtimeVehicle{}, Tasks: map[string]*runtimeTask{},
-			Locks: map[string]lockOwner{}, Charging: map[string]*chargeState{}, AreaState: map[string]string{}, ElevatorState: map[string]string{}}
+			Locks: map[string]lockOwner{}, Charging: map[string]*chargeState{}, AreaState: map[string]string{}, ElevatorState: map[string]string{},
+			Trips: map[string]*tripState{}, TripByVehicle: map[string]*tripState{}}
 		vehicles, err := s.Store.ListVehicles(ctx, m.ID, nil, "", "", 0)
 		if err != nil {
 			return err
@@ -205,8 +217,11 @@ func (s *Scheduler) loadMaps(ctx context.Context) error {
 			}
 		}
 		rt.Chargers, _ = s.Store.ListResources(ctx, m.ID, "charger", "")
+		rt.Elevators, _ = s.Store.ListElevatorRuntime(ctx, m.ID)
 		rt.AreaState, _ = s.Store.AreaStateMap(ctx, m.ID)
 		rt.ElevatorState, _ = s.Store.ElevatorStates(ctx, m.ID)
+		s.restoreTrips(ctx, rt)
+		s.restoreCharging(ctx, rt)
 		s.mu.Lock()
 		s.maps[m.ID] = rt
 		s.mu.Unlock()

@@ -27,6 +27,13 @@ type Config struct {
 	CORSOrigin   string
 	ExtMockURL   string
 	MQTTURL      string
+	MQTTUsername string
+	MQTTPassword string
+	MQTTClientID string
+	MQTTTopic    string
+	MQTTInsecure bool
+	VDAVersion   string
+	VDAManufacturer string
 	VGWMode      string
 	VGWSimSpeed  float64
 	Cycle        time.Duration
@@ -57,6 +64,13 @@ func Load() Config {
 		CORSOrigin:   env("RCS_API_CORS_ORIGIN", "http://127.0.0.1:5273"),
 		ExtMockURL:   env("RCS_EXT_MOCK_URL", "http://127.0.0.1:8082/mock/external/task-status"),
 		MQTTURL:      env("RCS_MQTT_URL", ""),
+		MQTTUsername: env("RCS_MQTT_USERNAME", ""),
+		MQTTPassword: env("RCS_MQTT_PASSWORD", ""),
+		MQTTClientID: env("RCS_MQTT_CLIENT_ID", "rcs-vgw"),
+		MQTTTopic:    env("RCS_MQTT_TOPIC_PREFIX", "vda5050/v2"),
+		MQTTInsecure: envBool("RCS_MQTT_TLS_INSECURE", false),
+		VDAVersion:   env("RCS_VDA5050_VERSION", "2.0.0"),
+		VDAManufacturer: env("RCS_VDA5050_MANUFACTURER", "zl"),
 		VGWMode:      env("RCS_VGW_MODE", "sim"),
 		VGWSimSpeed:  envFloat("RCS_VGW_SIM_SPEED", 6),
 		Cycle:        envDur("RCS_SCHED_CYCLE", 100*time.Millisecond),

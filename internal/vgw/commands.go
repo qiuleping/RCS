@@ -19,6 +19,8 @@ func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
 
 func mathHypot(x, y float64) float64 { return math.Sqrt(x*x + y*y) }
 
+func timePtr(t time.Time) *time.Time { return &t }
+
 func nearestStation(g *space.Graph, pos store.Position) string {
 	best := ""
 	bestD := 1e18
@@ -90,6 +92,14 @@ func (g *Gateway) handleCommand(ctx context.Context, mapID, raw string) {
 	if err := json.Unmarshal([]byte(raw), &env); err != nil {
 		return
 	}
+	if env.Type == "vehicle.elevator" {
+		g.handleElevatorCommand(ctx, mapID, env.Payload)
+		return
+	}
+	if g.VDA != nil {
+		g.VDA.routeVDACommand(ctx, mapID, env)
+		return
+	}
 	vid, _ := env.Payload["vehicleId"].(string)
 	g.mu.Lock()
 	sim := g.maps[mapID]
@@ -115,8 +125,25 @@ func (g *Gateway) handleCommand(ctx context.Context, mapID, raw string) {
 	case "vehicle.order":
 		v.TaskID = str(env.Payload, "taskId")
 		v.Seq = intNum(env.Payload["seq"])
-		v.Target = str(env.Payload, "targetStation")
 		v.Order = nil
+		v.Route = nil
+		v.RouteIdx = 0
+		v.InElevator = false
+		if raw, ok := env.Payload["stations"]; ok {
+			b, _ := json.Marshal(raw)
+			var stations []string
+			if err := json.Unmarshal(b, &stations); err == nil && len(stations) > 0 {
+				v.Route = stations
+			}
+		}
+		if len(v.Route) == 0 {
+			if target := str(env.Payload, "targetStation"); target != "" {
+				v.Route = []string{target}
+			}
+		}
+		if len(v.Route) > 0 {
+			v.Target = v.Route[0]
+		}
 		v.Arrived = false
 		if v.Status != "charging" {
 			v.Status = "work"

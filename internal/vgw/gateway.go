@@ -19,6 +19,9 @@ type Gateway struct {
 	Cfg    config.Config
 	Logger *slog.Logger
 
+	// VDA 非空时启用 VDA5050/MQTT 实车接入（RCS_VGW_MODE=vda5050）。
+	VDA *VDAAdapter
+
 	mu   sync.Mutex
 	maps map[string]*mapSim
 	tick int
@@ -35,8 +38,11 @@ type simVehicle struct {
 	TaskID     string
 	Seq        int
 	Order      []string
+	Route      []string
+	RouteIdx   int
 	Target     string
 	Arrived    bool
+	InElevator bool
 	NextWander time.Time
 	ChargeTo   int
 }
@@ -47,11 +53,24 @@ type mapSim struct {
 }
 
 func New(s *store.Store, r *redis.Client, cfg config.Config, logger *slog.Logger) *Gateway {
-	return &Gateway{Store: s, RDB: r, Cfg: cfg, Logger: logger, maps: map[string]*mapSim{}}
+	g := &Gateway{Store: s, RDB: r, Cfg: cfg, Logger: logger, maps: map[string]*mapSim{}}
+	if cfg.VGWMode == "vda5050" {
+		g.VDA = NewVDAAdapter(s, r, cfg, logger)
+	}
+	return g
 }
 
 func (g *Gateway) Run(ctx context.Context) error {
-	if err := g.load(ctx); err != nil {
+	if g.VDA != nil {
+		if err := g.loadMapIDs(ctx); err != nil {
+			return err
+		}
+		go func() {
+			if err := g.VDA.Run(ctx); err != nil && ctx.Err() == nil {
+				g.Logger.Error("VDA5050 接入退出", "err", err)
+			}
+		}()
+	} else if err := g.load(ctx); err != nil {
 		return err
 	}
 	g.mu.Lock()
@@ -62,6 +81,10 @@ func (g *Gateway) Run(ctx context.Context) error {
 	g.mu.Unlock()
 	for _, id := range ids {
 		go g.consume(ctx, id)
+	}
+	if g.VDA != nil {
+		<-ctx.Done()
+		return nil
 	}
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -125,6 +148,22 @@ func (g *Gateway) load(ctx context.Context) error {
 	return nil
 }
 
+// loadMapIDs 仅登记命令流所需的地图，不加载地图图结构（真实接入模式）。
+func (g *Gateway) loadMapIDs(ctx context.Context) error {
+	maps, err := g.Store.ListMaps(ctx)
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	for _, m := range maps {
+		if m.Status == "published" {
+			g.maps[m.ID] = &mapSim{Vehicles: map[string]*simVehicle{}}
+		}
+	}
+	g.mu.Unlock()
+	return nil
+}
+
 func (g *Gateway) step(ctx context.Context) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -150,7 +189,7 @@ func (g *Gateway) step(ctx context.Context) {
 						v.Battery++
 					}
 				}
-			} else if movable && v.Target != "" {
+			} else if movable && v.Target != "" && !v.InElevator {
 				st, ok := sim.Graph.Station(v.Target)
 				if ok {
 					dx, dy := st.X-v.Pos.X, st.Y-v.Pos.Y
@@ -162,20 +201,37 @@ func (g *Gateway) step(ctx context.Context) {
 						v.Pos.StationID = st.StationID
 						v.Pos.AreaID = st.AreaID
 						v.Pos.Yaw = st.Yaw
+						v.Pos.At = &now
 						v.Arrived = true
-						v.Target = ""
-						v.Order = nil
 						if v.TaskID != "" {
-							g.publishEvent(ctx, pipe, mapID, "vehicle.arrived", map[string]any{
+							g.publishEvent(ctx, pipe, mapID, "vehicle.node_reached", map[string]any{
 								"vehicleId": v.ID, "vehicleCode": v.Code, "taskId": v.TaskID, "seq": v.Seq,
-								"station": st.StationID, "layer": st.FloorID})
+								"station": st.StationID, "layer": st.FloorID, "nodeIndex": v.RouteIdx})
+						}
+						v.Target = ""
+						v.RouteIdx++
+						if v.RouteIdx < len(v.Route) {
+							next := v.Route[v.RouteIdx]
+							if nextSt, ok := sim.Graph.Station(next); ok && nextSt.FloorID != st.FloorID {
+								// 需要换层：车辆在电梯厅等待调度乘梯，不自行跨层
+								v.InElevator = true
+							} else {
+								v.Target = next
+							}
+						} else {
+							v.Route = nil
+							v.Order = nil
+							if v.TaskID != "" {
+								g.publishEvent(ctx, pipe, mapID, "vehicle.arrived", map[string]any{
+									"vehicleId": v.ID, "vehicleCode": v.Code, "taskId": v.TaskID, "seq": v.Seq,
+									"station": st.StationID, "layer": st.FloorID})
+							}
 						}
 					} else {
 						v.Pos.X += dx / dist * stepLen
 						v.Pos.Y += dy / dist * stepLen
-						v.Pos.FloorID = st.FloorID
-						v.Pos.StationID = nearestStation(sim.Graph, v.Pos)
-						if st2, ok := sim.Graph.Station(v.Pos.StationID); ok {
+						if st2, ok := sim.Graph.Station(nearestStation(sim.Graph, v.Pos)); ok {
+							v.Pos.FloorID = st2.FloorID
 							v.Pos.AreaID = st2.AreaID
 						}
 					}
