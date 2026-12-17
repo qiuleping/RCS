@@ -72,6 +72,16 @@ type item struct {
 	f  float64
 }
 
+// 分块常量：保证任意单次连续分配 <1MiB（契约 7.4 单对象上限）。
+// stateRec 112B × 4096 ≈ 448KiB；pathStep 64B × 2048 = 128KiB。
+const (
+	stateChunkShift = 12
+	stateChunkSize  = 1 << stateChunkShift
+	stateChunkMask  = stateChunkSize - 1
+	stepChunk       = 2048
+	queueChunk      = 4096 // item 24B × 4096 ≈ 96KiB
+)
+
 // queue 手写二叉堆，避免 container/heap 的接口装箱开销。
 // 排序：f 升序；f 相同按 g 降序（沿最优走廊深入，减少平台扩展）；再按状态 ID 稳定排序。
 type queue struct {
@@ -92,6 +102,12 @@ func (q *queue) less(i, j int) bool {
 }
 
 func (q *queue) push(it item) {
+	// 按固定步长扩容：单次分配 ≤96KiB，避免大开放集下倍增产生 >1MiB 单对象。
+	if len(q.items) == cap(q.items) {
+		next := make([]item, len(q.items), cap(q.items)+queueChunk)
+		copy(next, q.items)
+		q.items = next
+	}
 	q.items = append(q.items, it)
 	i := len(q.items) - 1
 	for i > 0 {
@@ -139,11 +155,12 @@ type searcher struct {
 
 	buf []move
 
-	ids        map[string]int
-	states     []stateRec
-	hcache     map[string]float64
-	floorCache map[string]int
-	bearCache  map[string]float64
+	ids         map[string]int
+	stateChunks [][]stateRec
+	nStates     int
+	hcache      map[string]float64
+	floorCache  map[string]int
+	bearCache   map[string]float64
 }
 
 // move 一次状态转移。
@@ -173,21 +190,21 @@ func (s *searcher) run(start, goal string) (searchResult, error) {
 	}
 	s.goal = goalRef
 	s.ids = make(map[string]int, 1024)
-	s.states = s.states[:0]
+	s.nStates = 0
 	s.hcache = make(map[string]float64, 1024)
 	s.floorCache = make(map[string]int, 1024)
 	s.bearCache = make(map[string]float64, 1024)
 
 	startID := s.stateID(start)
-	s.states[startID].seen = true
-	s.states[startID].f = s.heuristic(start)
+	s.rec(startID).seen = true
+	s.rec(startID).f = s.heuristic(start)
 	q := &queue{items: make([]item, 0, 256)}
-	q.push(item{id: startID, g: 0, f: s.states[startID].f})
+	q.push(item{id: startID, g: 0, f: s.rec(startID).f})
 	expanded := 0
 
 	for q.len() > 0 {
 		cur := q.pop()
-		rec := &s.states[cur.id]
+		rec := s.rec(cur.id)
 		if rec.closed || cur.f > rec.f+1e-9 {
 			continue
 		}
@@ -217,11 +234,11 @@ func (s *searcher) run(start, goal string) (searchResult, error) {
 		for _, mv := range moves {
 			nid := s.stateID(mv.to)
 			ng := g + mv.cost
-			if s.states[nid].seen && ng >= s.states[nid].g-1e-12 {
+			if s.rec(nid).seen && ng >= s.rec(nid).g-1e-12 {
 				continue
 			}
 			nf := ng + s.heuristic(mv.to)
-			nrec := &s.states[nid]
+			nrec := s.rec(nid)
 			nrec.seen = true
 			nrec.g = ng
 			nrec.f = nf
@@ -244,14 +261,25 @@ func (s *searcher) run(start, goal string) (searchResult, error) {
 	return searchResult{}, &algo.NoPathError{Reason: "无可达路径（不连通或被封锁）", Detail: map[string]string{"from": start, "to": goal}}
 }
 
+// stateID 分配状态下标；状态按 4096 个一块存放，单次分配 ≈448KiB。
 func (s *searcher) stateID(station string) int {
 	if id, ok := s.ids[station]; ok {
 		return id
 	}
-	id := len(s.states)
+	id := s.nStates
+	s.nStates++
 	s.ids[station] = id
-	s.states = append(s.states, stateRec{station: station})
+	chunk := id >> stateChunkShift
+	if chunk >= len(s.stateChunks) {
+		s.stateChunks = append(s.stateChunks, make([]stateRec, stateChunkSize))
+	}
+	*s.rec(id) = stateRec{station: station}
 	return id
+}
+
+// rec 取状态记录；调用前须已由 stateID 创建，跨腿复用的块无需清零。
+func (s *searcher) rec(id int) *stateRec {
+	return &s.stateChunks[id>>stateChunkShift][id&stateChunkMask]
 }
 
 func (s *searcher) heuristic(station string) float64 {
@@ -407,14 +435,14 @@ func (s *searcher) elevatorMoves(station string, floor int) []move {
 
 func (s *searcher) reconstruct(goalID int, expanded int) (searchResult, error) {
 	res := searchResult{expanded: expanded}
-	steps := make([]pathStep, 0, 16)
+	steps := make([]pathStep, 0, stepChunk)
 	cur := goalID
-	rec := s.states[cur]
+	rec := *s.rec(cur)
 	res.hasCongestion = rec.hasParent && rec.parent.congested
 	res.hasBranch = rec.hasParent && rec.parent.branch
 	for rec.hasParent {
 		p := rec.parent
-		steps = append(steps, pathStep{
+		steps = appendStepChunk(steps, pathStep{
 			station:  rec.station,
 			edgeID:   p.edgeID,
 			transfer: p.transfer,
@@ -426,10 +454,10 @@ func (s *searcher) reconstruct(goalID int, expanded int) (searchResult, error) {
 		res.eta += p.eta
 		res.length += p.length
 		cur = p.prevID
-		rec = s.states[cur]
+		rec = *s.rec(cur)
 	}
 	// 追加起点（无入边）
-	steps = append(steps, pathStep{station: rec.station})
+	steps = appendStepChunk(steps, pathStep{station: rec.station})
 	// 反转，使首元素为起点
 	for i, j := 0, len(steps)-1; i < j; i, j = i+1, j-1 {
 		steps[i], steps[j] = steps[j], steps[i]
@@ -439,6 +467,24 @@ func (s *searcher) reconstruct(goalID int, expanded int) (searchResult, error) {
 	steps[0].transfer = nil
 	res.steps = steps
 	return res, nil
+}
+
+// appendStepChunk 按固定步长扩容，避免 append 倍增产生超过 1MiB 的单对象。
+func appendStepChunk(steps []pathStep, st pathStep) []pathStep {
+	if len(steps) == cap(steps) {
+		next := make([]pathStep, len(steps), cap(steps)+stepChunk)
+		copy(next, steps)
+		steps = next
+	}
+	return append(steps, st)
+}
+
+// appendStepsChunk 逐个追加，保证目标切片单次分配同样受 stepChunk 约束。
+func appendStepsChunk(dst, src []pathStep) []pathStep {
+	for _, st := range src {
+		dst = appendStepChunk(dst, st)
+	}
+	return dst
 }
 
 func servedFloors(c algo.ConnectorView) []int {

@@ -81,7 +81,7 @@ func defaultPlan(in *PlanInput) (*PlanOutput, error) {
 		return nil, fmt.Errorf("规划输入不完整")
 	}
 	// 契约 v1.2 / PH-10：全部途经点相同 → 单段零边 + same_station。
-	if sameStations(in.Waypoints) {
+	if sameStations(in.Graph, in.Meta.MapID, in.Waypoints) {
 		start := in.Waypoints[0].Station
 		return &PlanOutput{
 			Segments:        []PlanSegment{{FloorID: floorOf(in.Graph, start), Stations: []string{start.StationID}, Edges: []string{}}},

@@ -82,7 +82,7 @@ func (p *Plugin) Plan(ctx context.Context, in *algo.PlanInput) (*algo.PlanOutput
 
 	// 契约 v1.2 / PH-10：全部途经点相同（含起点=终点）时返回单段零边路径，
 	// 并给出 same_station 原因，不得落库空 Reasons。
-	if allSameStations(in.Waypoints) {
+	if allSameStations(in.Graph, in.Meta.MapID, in.Waypoints) {
 		start := in.Waypoints[0].Station
 		floor := start.FloorID
 		if floor == 0 {
@@ -161,10 +161,16 @@ func (p *Plugin) Plan(ctx context.Context, in *algo.PlanInput) (*algo.PlanOutput
 					})
 					leg = alt
 				} else {
+					// 契约 v1.3 detour_over_limit：重算后仍超限，保留代价更优者，
+					// Detail 必须含 baselineLengthM/actualLengthM/maxDetourRatio。
 					reasons = appendReason(reasons, algo.DecisionReason{
-						Code:    algo.PlanReasonDetourCongestion,
-						Message: fmt.Sprintf("绕行 %.1f m 超过上限 %.1f 倍（最短路 %.1f m），仍取综合代价最优路径", leg.length, maxDetour, shortest.length),
-						Detail:  map[string]any{"lengthM": round6(leg.length), "shortestM": round6(shortest.length)},
+						Code:    algo.PlanReasonDetourOverLimit,
+						Message: fmt.Sprintf("绕行 %.1f m 超过上限 %.1f 倍（基线 %.1f m），重算后仍超限，保留综合代价最优路径", leg.length, maxDetour, shortest.length),
+						Detail: map[string]any{
+							"baselineLengthM": round6(shortest.length),
+							"actualLengthM":   round6(leg.length),
+							"maxDetourRatio":  maxDetour,
+						},
 					})
 				}
 			}
@@ -176,9 +182,9 @@ func (p *Plugin) Plan(ctx context.Context, in *algo.PlanInput) (*algo.PlanOutput
 			})
 		}
 		if len(steps) == 0 {
-			steps = append(steps, leg.steps...)
+			steps = appendStepsChunk(steps, leg.steps)
 		} else {
-			steps = append(steps, leg.steps[1:]...)
+			steps = appendStepsChunk(steps, leg.steps[1:])
 		}
 	}
 
@@ -412,18 +418,44 @@ func containsInt(list []int, v int) bool {
 	return false
 }
 
-// allSameStations 判断全部途经点是否为同一站点（契约 4.3 same_station 条件）。
-func allSameStations(wps []algo.Waypoint) bool {
+// allSameStations 判断全部途经点是否为同一站点。按契约 v1.3 以
+// (mapId, stationId, floorId) 三元组判等，缺失字段回退 Meta/图快照，
+// 避免跨层同名站点被误判为同站。
+func allSameStations(g algo.GraphView, mapID string, wps []algo.Waypoint) bool {
 	if len(wps) == 0 {
 		return false
 	}
-	id := wps[0].Station.StationID
+	first := stationTriple(g, mapID, wps[0].Station)
 	for _, wp := range wps[1:] {
-		if wp.Station.StationID != id {
+		if stationTriple(g, mapID, wp.Station) != first {
 			return false
 		}
 	}
 	return true
+}
+
+type stationKey struct {
+	mapID   string
+	id      string
+	floorID int
+}
+
+func stationTriple(g algo.GraphView, mapID string, ref algo.StationRef) stationKey {
+	k := stationKey{mapID: ref.MapID, id: ref.StationID, floorID: ref.FloorID}
+	if k.mapID == "" {
+		k.mapID = mapID
+	}
+	if ref.StationID != "" {
+		if st, ok := g.Station(ref.StationID); ok {
+			if k.floorID == 0 {
+				k.floorID = st.FloorID
+			}
+			if k.mapID == "" {
+				k.mapID = st.MapID
+			}
+		}
+	}
+	return k
 }
 
 func appendReason(list []algo.DecisionReason, r algo.DecisionReason) []algo.DecisionReason {

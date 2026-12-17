@@ -4,7 +4,7 @@
 | --- | --- |
 | 日期 | 2026-12-17 |
 | 环境 | Linux amd64，Go 1.25.1，AMD EPYC 9Y24（单线程基准） |
-| 契约 | RCS-ALG-CT-001 **v1.2**（第 10 章裁定表、第 11 章变更记录） |
+| 契约 | RCS-ALG-CT-001 **v1.3**（第 10 章裁定表、第 11 章变更记录） |
 | 源码 | `internal/algo`（契约 + 校验 + 宿主 + fallback）、`internal/algo/plugins/{dispatch,plan,traffic,charge}` |
 | 文档 | `docs/algo/README.md` 及四篇算法分层说明 |
 | 结论 | `go vet ./...` 0 问题；`go test ./...` 全部通过；管制 P99 已回到 3ms 目标内；测试报告 ALG-001～ALG-013 全部处理 |
@@ -33,8 +33,8 @@
 | ALG-008 | P2 | `callWithRecover` 返回实际耗时，`OnDecision` 记录真实 `cost`（覆盖插件与 fallback） | `TestHostRecordsDecisionCost` |
 | ALG-009 | P2 | 管制分配优化：`grantSet` 内联锁授权集合、`slices.SortStableFunc` 替代反射排序、输出/锁缓冲预分配、移除中间 reasons map | `BenchmarkArbitrate2000Contenders`：2.9→1.2–1.5ms，9150→1064 allocs/op |
 | ALG-010 | P3 | `ValidatePlan` 校验 Reason Code 白名单 + `Reasons≥1`；`ValidateTraffic` 校验 Denial Reason 白名单；`ValidateCharging` 增加 CH-8 | `TestValidatePlanRejectsUnknownReasonAndEmpty`、`TestValidateTrafficRejectsUnknownDenialReason`、`TestChargingOutputValidateBounds` |
-| ALG-011 | P3 | **v1.2 对齐**：新增 `same_station` 原因码；同站返回单段零边 + `same_station`；`ValidatePlan` 实现 PH-10（≥1 条/白名单/同站必含、非全同不得含）；fallback 同口径 | `同站路径输出 same_station`、`全部途经点相同输出 same_station`、`TestFallbackPlanSameStation`、`TestValidatePlanPH10` |
-| ALG-012 | P3 | **v1.2 判定通过**：7.4 双层口径下单对象均 <1MiB、单次累计分配在预算内（路径 10k ≤12MiB、跨 3 层 ≤8MiB、管制 2000 ≤4MiB） | 第 4 节 `B/op` 实测 8.76/5.43/1.23MB |
+| ALG-011 | P3 | **v1.3 对齐**：白名单移除 `no_path`、补回 `detour_over_limit`（Detail 三键）；`same_station` 按 `(mapId,stationId,floorId)` 判等；PH-10 增加零边结构校验（单段零边、无电梯、代价 0）；同站返回单段零边 + `same_station`，fallback 同口径 | `同站路径输出 same_station`、`全部途经点相同输出 same_station`、`同名站不同楼层不算同站`、`绕行超限输出 detour_over_limit`、`TestFallbackPlanSameStation`、`TestValidatePlanPH10`（5 组） |
+| ALG-012 | P3 | **v1.3 关闭**：累计预算通过（5.93/3.28/1.23MB，预算 12/8/4MiB）；单对象按分块扩容把每次 `make` 限制在 ≤448KiB，并给出完整“最大单次分配清单”+`-memprofile` 证据 | 第 4 节 `-benchmem`/`go tool pprof` 原始输出与清单 |
 | ALG-013 | P4 | `maxExpansions` 从 `Params()` 移除改为内部常量；补 `DenialRetryAfter` 常量与白名单；fallback 派单改用 §8 公式且只用 `Meta.Now`；`PlanInput.Budget` 落地为子超时；充电批量 50ms 由宿主逐车调用（无批量接口） | `TestFallbackDispatchFormulaAndCap`、`TestLeaseCapSingleSource`、`TestValidateTrafficRejectsUnknownDenialReason` |
 
 ## 3. 静态检查与单元测试
@@ -63,29 +63,29 @@ ok  	github.com/qiuleping/RCS/internal/store
 - fallback：跨层分段（hall/inside 两种地图）、电梯缺失/不服务/故障、同站、封锁、管制 shared/exclusive/
   容量/TH-9、派单 §8 公式与前 20 截断、充电 CH-3/CH-8。
 - 派单：10 个契约夹具 + 平局确定性 + 参数完整性。
-- 路径：26 个用例（含电梯服务楼层不覆盖、全部不覆盖、Elevators 为空、单梯缺失、同站/全同多途经点
-  `same_station`、非全同含 `same_station` 反例），逐例通过 `ValidatePlan`（PH-1～PH-10）。
+- 路径：28 个用例（含电梯服务楼层不覆盖、全部不覆盖、Elevators 为空、单梯缺失、同站/全同多途经点
+  `same_station`、同名站不同楼层、绕行超限 `detour_over_limit`），逐例通过 `ValidatePlan`（PH-1～PH-10）。
 - 管制：4 车环、对向单车道、路口四向、电梯容量 1、区域满、老化、超时回退、过期租约、TH-9 共享锁，逐例通过 `ValidateTraffic`。
 - 充电：15 个场景（含 `AllowInterrupt=false` 排队、CH-3/CH-8 反例），逐例通过 `ValidateCharging`。
 
 ## 4. 基准测试（回归后复跑）
 
 ```
-$ go test ./internal/algo/plugins/... -run '^$' -bench . -benchtime=20x
-BenchmarkDecide50Chargers-4           20     7433 ns/op     3394 B/op       9 allocs/op
-BenchmarkDecide200Candidates-4        20   100990 ns/op
-BenchmarkPlan10kSingleFloor-4         20 26263861 ns/op  8764496 B/op     391 allocs/op
-BenchmarkPlanThreeFloors-4            20 14842429 ns/op  5427825 B/op     276 allocs/op
-BenchmarkArbitrate2000Contenders-4    20  1459749 ns/op  1228912 B/op    1064 allocs/op
+$ go test ./internal/algo/plugins/... -run '^$' -bench . -benchtime 20x -count 1
+BenchmarkDecide50Chargers-4           20     9022 ns/op     3410 B/op       9 allocs/op
+BenchmarkDecide200Candidates-4        20   100137 ns/op
+BenchmarkPlan10kSingleFloor-4         20 24228457 ns/op  5931628 B/op     374 allocs/op
+BenchmarkPlanThreeFloors-4            20 15148835 ns/op  3282657 B/op     255 allocs/op
+BenchmarkArbitrate2000Contenders-4    20  1173995 ns/op  1229160 B/op    1064 allocs/op
 ```
 
 | 指标 | 实测 | 契约预算 | 判定 |
 | --- | --- | --- | --- |
 | 派单 200 候选 | 0.101 ms | P99 ≤5ms / 硬超时 20ms | 通过 |
-| 路径 10k 站点单层 | 26.3 ms | P99 ≤40ms / 硬超时 250ms | 通过 |
-| 路径跨 3 层（3×3600 站点、双梯） | 14.8 ms | P99 ≤150ms | 通过 |
-| 管制 2000 竞争者 | 1.46 ms（均值） | P99 ≤3ms / 硬超时 10ms | 通过 |
-| 充电 50 桩 | 0.007 ms | P99 ≤3ms / 硬超时 20ms | 通过 |
+| 路径 10k 站点单层 | 24.2 ms / 5.93MB | P99 ≤40ms / 累计 ≤12MiB | 通过 |
+| 路径跨 3 层（3×3600 站点、双梯） | 15.1 ms / 3.28MB | P99 ≤150ms / 累计 ≤8MiB | 通过 |
+| 管制 2000 竞争者 | 1.17 ms / 1.23MB（均值） | P99 ≤3ms / 累计 ≤4MiB | 通过 |
+| 充电 50 桩 | 0.009 ms | P99 ≤3ms / 硬超时 20ms | 通过 |
 
 管制分布探测（2000 竞争者，5 次 × 300 样本，独立探针）：
 

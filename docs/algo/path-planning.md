@@ -171,17 +171,23 @@ eta  = EstWaitSec + EstRideSec
 `ElevatorOption` 缺失或状态为 `fault/offline/disabled` 一律跳过（G-12）。这样可保证电梯分层服务、
 检修或两处数据不一致时不会选到“不服务目标楼层”的梯，避免输出被 PH-7 拒绝后降级。
 
-### 7.2 同站路径与 PH-10（契约 v1.2 / ALG-011）
+### 7.2 同站路径与 PH-10（契约 v1.3 / ALG-011）
 
-`Waypoints` 全部站点相同（含起点=终点）时，插件直接返回**单段零边**路径：
-`Stations=[S]`、`Edges=[]`、`Cost/EtaSec/LengthM=0`、`ElevatorChoices=[]`，并在 `Reasons` 中给出
-`same_station`（Message 例：“起点与终点相同，无需移动”）。非全同路径**不得**返回 `same_station`。
+**判等口径**：全部途经点按 `(mapId, stationId, floorId)` 三元组判等（缺失字段回退 `Meta.MapID` 与
+图快照），跨层同名站不视为同站。
 
-`ValidatePlan` 的 PH-10 校验：
+全部相同时插件直接返回**单段零边**路径：`Stations=[S]`、`Edges=[]`、
+`Cost/EtaSec/LengthM=0`、`ElevatorChoices=[]`，并在 `Reasons` 中给出 `same_station`
+（Message 例：“起点与终点相同，无需移动”）。非全同路径**不得**返回 `same_station`。
+
+`ValidatePlan` 的 PH-10 校验（v1.3）：
 
 1. `Reasons ≥1` 条，`Message` 非空；
-2. `Code` ∈ 契约 4.3 白名单 `road_class_preferred/detour_congestion/elevator_low_wait/no_path/same_station`；
-3. 全部途经点相同必须含 `same_station`；非全同含 `same_station` 判非法。
+2. `Code` ∈ 白名单 `road_class_preferred/detour_congestion/detour_over_limit/elevator_low_wait/same_station`
+   （v1.3 移除与 PH-8 冲突的 `no_path`，补回 `detour_over_limit`）；
+3. `detour_over_limit` 的 `Detail` 必须含 `baselineLengthM/actualLengthM/maxDetourRatio` 且为数值；
+4. 全部途经点相同必须含 `same_station`；非全同含 `same_station` 判非法；
+5. 全同时结构须为单段零边、无 `ElevatorChoices`、代价/时间/长度均为 0。
 
 内置 fallback 同口径（同样输出单段零边 + `same_station`），宿主对 fallback 也执行 `ValidatePlan`。
 
@@ -191,7 +197,7 @@ eta  = EstWaitSec + EstRideSec
 
 ## 9. 测试与基准
 
-夹具覆盖：同层最短路、主干优先、拥堵绕行、封锁改道、全封锁、单向边、动态禁行车型、静态车型限制、跨层单梯、双梯择优、电梯故障切换、全部故障、**Elevators 为空 → 无可用电梯**、**单梯缺失改用另一部**、**唯一电梯缺失无解**、多途经点顺序、途经点超限、终点不存在、起点封锁、结果确定性、取消上下文、段汇总一致性、**Params 不含 cacheTTLSec**。每个成功输出均通过 `algo.ValidatePlan`（PH-1～PH-10），并覆盖同站 `same_station`、全同多途经点、非全同含 `same_station` 三类 PH-10 反例。
+夹具覆盖：同层最短路、主干优先、拥堵绕行、**绕行超限 `detour_over_limit`（Detail 三键）**、封锁改道、全封锁、单向边、动态禁行车型、静态车型限制、跨层单梯、双梯择优、电梯故障切换、全部故障、**Elevators 为空 → 无可用电梯**、**单梯缺失改用另一部**、**唯一电梯缺失无解**、多途经点顺序、途经点超限、终点不存在、起点封锁、结果确定性、取消上下文、段汇总一致性、**Params 不含 cacheTTLSec**、同站 `same_station`、全同多途经点、**同名站不同楼层不算同站**。每个成功输出均通过 `algo.ValidatePlan`（PH-1～PH-10）；PH-10 另有 5 组校验反例：空 Reasons、`no_path`/未知 code、`detour_over_limit` 缺 Detail、非全同含 `same_station`、同站多段/带边/非零代价/带电梯选择。
 
 ## 10. 相关契约缺口（v1.1 已裁定）
 

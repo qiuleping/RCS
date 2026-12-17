@@ -97,6 +97,23 @@ func simpleFloor() *testGraph {
 	return g
 }
 
+// overLimitGraph 构造“绕行必然超限”的单层网络：
+// 主线 S-M-G 长 172.0 m（其中 E-SM 有拥堵），支线 S-B-G 长 100.5 m 但限速 0.05 m/s。
+// 仅按长度搜索会选支线（基线 100.5 m），综合代价搜索会选主线（172.0 m），
+// 两者均超过 maxDetourRatio=1.5 的 150.75 m 上限，用于触发 detour_over_limit。
+func overLimitGraph() *testGraph {
+	g := newGraph()
+	g.addStation("S", 1, 0, 0)
+	g.addStation("M", 1, 50, 70)
+	g.addStation("G", 1, 100, 0)
+	g.addStation("B", 1, 50, 5)
+	g.addEdge("E-SM", "S", "M", edgeOpt{length: 86.02})
+	g.addEdge("E-MG", "M", "G", edgeOpt{length: 86.02})
+	g.addEdge("E-SB", "S", "B", edgeOpt{length: 50.25, speed: 0.05, road: "branch"})
+	g.addEdge("E-BG", "B", "G", edgeOpt{length: 50.25, speed: 0.05, road: "branch"})
+	return g
+}
+
 func planInput(g *testGraph, from, to string) *algo.PlanInput {
 	return &algo.PlanInput{
 		Meta:      algo.SnapshotMeta{MapID: "m1", MapVersion: 7, CycleID: "c-1", Seed: 42},

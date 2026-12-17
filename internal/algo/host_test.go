@@ -148,7 +148,7 @@ func TestValidateTrafficRejectsUnknownDenialReason(t *testing.T) {
 	}
 }
 
-func TestValidatePlanRejectsUnknownReasonAndEmpty(t *testing.T) {
+func TestValidatePlanPH10(t *testing.T) {
 	g := newFallbackGraph()
 	g.station("S", 1).station("G", 1)
 	g.edge("E-SG", "S", "G", 10)
@@ -157,18 +157,107 @@ func TestValidatePlanRejectsUnknownReasonAndEmpty(t *testing.T) {
 		Segments:  []PlanSegment{{FloorID: 1, Stations: []string{"S", "G"}, Edges: []string{"E-SG"}, Cost: 10, LengthM: 10, EtaSec: 6.67}},
 		TotalCost: 10, LengthM: 10, EtaSec: 6.67,
 	}
-	bad := *base
-	bad.Reasons = []DecisionReason{{Code: "fallback", Message: "非法 code"}}
-	if err := ValidatePlan(in, &bad); err == nil {
-		t.Fatal("Reasons code 不在契约枚举内应被拒绝")
-	}
-	empty := *base
-	if err := ValidatePlan(in, &empty); err == nil {
-		t.Fatal("Reasons 为空应被拒绝（契约 4.3 要求 ≥1 条）")
-	}
-	ok := *base
-	ok.Reasons = []DecisionReason{{Code: PlanReasonRoadClassPreferred, Message: "正常理由"}}
-	if err := ValidatePlan(in, &ok); err != nil {
-		t.Fatalf("合法 Reasons 不应报错: %v", err)
-	}
+
+	t.Run("Reasons 为空或未知 code 拒绝", func(t *testing.T) {
+		empty := *base
+		if err := ValidatePlan(in, &empty); err == nil {
+			t.Fatal("Reasons 为空应被拒绝（PH-10 要求 ≥1 条）")
+		}
+		for _, code := range []string{"fallback", "no_path"} {
+			out := *base
+			out.Reasons = []DecisionReason{{Code: code, Message: "非法 code"}}
+			if err := ValidatePlan(in, &out); err == nil {
+				t.Fatalf("code %q 不在 v1.3 白名单内应被拒绝", code)
+			}
+		}
+		ok := *base
+		ok.Reasons = []DecisionReason{{Code: PlanReasonRoadClassPreferred, Message: "正常理由"}}
+		if err := ValidatePlan(in, &ok); err != nil {
+			t.Fatalf("合法 Reasons 不应报错: %v", err)
+		}
+	})
+
+	t.Run("detour_over_limit 必须带 Detail", func(t *testing.T) {
+		bad := *base
+		bad.Reasons = []DecisionReason{{Code: PlanReasonDetourOverLimit, Message: "超限"}}
+		if err := ValidatePlan(in, &bad); err == nil {
+			t.Fatal("detour_over_limit 缺 Detail 应被拒绝")
+		}
+		part := *base
+		part.Reasons = []DecisionReason{{Code: PlanReasonDetourOverLimit, Message: "超限",
+			Detail: map[string]any{"actualLengthM": 20.0, "maxDetourRatio": 1.5}}}
+		if err := ValidatePlan(in, &part); err == nil {
+			t.Fatal("detour_over_limit 缺 baselineLengthM 应被拒绝")
+		}
+		ok := *base
+		ok.Reasons = []DecisionReason{{Code: PlanReasonDetourOverLimit, Message: "超限",
+			Detail: map[string]any{"baselineLengthM": 10.0, "actualLengthM": 20.0, "maxDetourRatio": 1.5}}}
+		if err := ValidatePlan(in, &ok); err != nil {
+			t.Fatalf("带完整 Detail 的 detour_over_limit 不应报错: %v", err)
+		}
+	})
+
+	t.Run("非全同不得含 same_station", func(t *testing.T) {
+		wrong := *base
+		wrong.Reasons = []DecisionReason{{Code: PlanReasonSameStation, Message: "起终点不同却声明同站"}}
+		if err := ValidatePlan(in, &wrong); err == nil {
+			t.Fatal("非全同路径含 same_station 应被拒绝")
+		}
+	})
+
+	t.Run("同站必须 same_station 且单段零边", func(t *testing.T) {
+		sameIn := fallbackPlanInput(g, "S", "S")
+		zero := func() *PlanOutput {
+			return &PlanOutput{
+				Segments: []PlanSegment{{FloorID: 1, Stations: []string{"S"}, Edges: []string{}}},
+				Reasons:  []DecisionReason{{Code: PlanReasonSameStation, Message: "起点与终点相同，无需移动"}},
+			}
+		}
+		missing := zero()
+		missing.Reasons = []DecisionReason{{Code: PlanReasonRoadClassPreferred, Message: "缺 same_station"}}
+		if err := ValidatePlan(sameIn, missing); err == nil {
+			t.Fatal("全同路径缺 same_station 应被拒绝")
+		}
+		if err := ValidatePlan(sameIn, zero()); err != nil {
+			t.Fatalf("同站合法输出不应报错: %v", err)
+		}
+		twoSeg := zero()
+		twoSeg.Segments = append(twoSeg.Segments, PlanSegment{FloorID: 1, Stations: []string{"S"}, Edges: []string{}})
+		if err := ValidatePlan(sameIn, twoSeg); err == nil {
+			t.Fatal("同站多段应被拒绝")
+		}
+		edged := zero()
+		edged.Segments[0].Edges = []string{"E-SG"}
+		edged.Segments[0].Stations = []string{"S", "G"}
+		if err := ValidatePlan(sameIn, edged); err == nil {
+			t.Fatal("同站路径带边应被拒绝")
+		}
+		priced := zero()
+		priced.Segments[0].Cost = 1
+		if err := ValidatePlan(sameIn, priced); err == nil {
+			t.Fatal("同站路径代价非 0 应被拒绝")
+		}
+		lift := zero()
+		lift.ElevatorChoices = []ElevatorChoice{{ElevatorID: "EL-1"}}
+		if err := ValidatePlan(sameIn, lift); err == nil {
+			t.Fatal("同站路径不得有 ElevatorChoice")
+		}
+	})
+
+	t.Run("同站按三元组判等", func(t *testing.T) {
+		// stationId 相同但 floorId 不同：不是同站，返回 same_station 非法。
+		diffFloor := fallbackPlanInput(g, "S", "S")
+		diffFloor.Waypoints[1].Station.FloorID = 2
+		out := &PlanOutput{
+			Segments: []PlanSegment{{FloorID: 1, Stations: []string{"S"}, Edges: []string{}}},
+			Reasons:  []DecisionReason{{Code: PlanReasonSameStation, Message: "跨层同名站不是同站"}},
+		}
+		if err := ValidatePlan(diffFloor, out); err == nil {
+			t.Fatal("(mapId,stationId,floorId) 不同却返回 same_station 应被拒绝")
+		}
+		out.Reasons = []DecisionReason{{Code: PlanReasonRoadClassPreferred, Message: "按普通路径处理"}}
+		if err := ValidatePlan(diffFloor, out); err != nil {
+			t.Fatalf("非全同（楼层不同）不应强制 same_station: %v", err)
+		}
+	})
 }

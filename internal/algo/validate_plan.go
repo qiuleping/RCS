@@ -25,8 +25,9 @@ func ValidatePlan(in *PlanInput, out *PlanOutput) error {
 	if len(out.Segments) == 0 {
 		return invalid("PH-5", "Segments 为空")
 	}
-	// PH-10 Reason：≥1 条且 code 在契约 4.3 白名单；全部途经点相同时必须含
-	// same_station，非全同不得含 same_station（契约 v1.2）。
+	// PH-10 Reason：≥1 条且 code 在契约 4.3 白名单；全部途经点相同（按
+	// (mapId, stationId, floorId) 三元组判等）时路径必须为单段零边并含
+	// same_station，非全同不得含 same_station（契约 v1.3）。
 	if len(out.Reasons) == 0 {
 		return invalid("PH-10", "Reasons 至少 1 条")
 	}
@@ -38,16 +39,43 @@ func ValidatePlan(in *PlanInput, out *PlanOutput) error {
 		if r.Code == PlanReasonSameStation {
 			hasSameStation = true
 		}
+		if r.Code == PlanReasonDetourOverLimit {
+			for _, key := range []string{"baselineLengthM", "actualLengthM", "maxDetourRatio"} {
+				v, ok := r.Detail[key]
+				if !ok {
+					return invalid("PH-10", "detour_over_limit 缺少 Detail.%s", key)
+				}
+				if f, ok := toFloat(v); !ok || !finite(f) {
+					return invalid("PH-10", "detour_over_limit 的 Detail.%s 非数值", key)
+				}
+			}
+		}
 		if err := validReason(r.Message); err != nil {
 			return err
 		}
 	}
-	allSame := sameStations(in.Waypoints)
+	allSame := sameStations(in.Graph, in.Meta.MapID, in.Waypoints)
 	if allSame && !hasSameStation {
 		return invalid("PH-10", "全部途经点相同但缺少 same_station 原因")
 	}
 	if !allSame && hasSameStation {
 		return invalid("PH-10", "途经点并非全部相同，不得返回 same_station")
+	}
+	if allSame {
+		// 4.3 same_station 结构：单段零边、无电梯选择、代价全 0。
+		if len(out.Segments) != 1 {
+			return invalid("PH-10", "同站路径必须为单段，实际 %d 段", len(out.Segments))
+		}
+		seg := out.Segments[0]
+		if len(seg.Stations) != 1 || len(seg.Edges) != 0 {
+			return invalid("PH-10", "同站路径必须为单站零边")
+		}
+		if math.Abs(seg.Cost) > costEpsilon || math.Abs(seg.EtaSec) > costEpsilon || math.Abs(seg.LengthM) > costEpsilon {
+			return invalid("PH-10", "同站路径 Cost/EtaSec/LengthM 必须为 0")
+		}
+		if len(out.ElevatorChoices) != 0 {
+			return invalid("PH-10", "同站路径不得有 ElevatorChoice")
+		}
 	}
 	if !finite(out.TotalCost) || !finite(out.LengthM) || !finite(out.EtaSec) {
 		return invalid("PH-9", "汇总数值非法")
@@ -257,16 +285,59 @@ func containsInt(list []int, v int) bool {
 	return false
 }
 
-// sameStations 判断全部途经点是否为同一站点（PH-10 / 4.3 same_station 条件）。
-func sameStations(wps []Waypoint) bool {
+// stationTriple 站点标识 (mapId, stationId, floorId)（契约 v1.3 same_station 判等口径）。
+type stationTriple struct {
+	mapID     string
+	stationID string
+	floorID   int
+}
+
+// stationTripleOf 解析站点三元组；缺失字段回退到 Meta/图快照，避免同一站点
+// 因调用方省略 mapId/floorId 被误判为不同站或跨层同名站被误判为同站。
+func stationTripleOf(g GraphView, mapID string, ref StationRef) stationTriple {
+	t := stationTriple{mapID: ref.MapID, stationID: ref.StationID, floorID: ref.FloorID}
+	if t.mapID == "" {
+		t.mapID = mapID
+	}
+	if ref.StationID != "" {
+		if st, ok := g.Station(ref.StationID); ok {
+			if t.floorID == 0 {
+				t.floorID = st.FloorID
+			}
+			if t.mapID == "" {
+				t.mapID = st.MapID
+			}
+		}
+	}
+	return t
+}
+
+// sameStations 判断全部途经点是否为同一站点（按三元组判等）。
+func sameStations(g GraphView, mapID string, wps []Waypoint) bool {
 	if len(wps) == 0 {
 		return false
 	}
-	id := wps[0].Station.StationID
+	first := stationTripleOf(g, mapID, wps[0].Station)
 	for _, wp := range wps[1:] {
-		if wp.Station.StationID != id {
+		if stationTripleOf(g, mapID, wp.Station) != first {
 			return false
 		}
 	}
 	return true
+}
+
+// toFloat 把 Detail 中的数值型值转成 float64。
+func toFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
 }

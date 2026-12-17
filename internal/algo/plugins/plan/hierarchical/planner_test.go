@@ -314,6 +314,50 @@ func TestPlanFixtures(t *testing.T) {
 		}
 	})
 
+	t.Run("同名站不同楼层不算同站", func(t *testing.T) {
+		g := simpleFloor()
+		in := planInput(g, "S", "S")
+		in.Waypoints[1].Station.FloorID = 2
+		out, err := p.Plan(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasReason(out, algo.PlanReasonSameStation) {
+			t.Fatalf("(mapId,stationId,floorId) 不同不得返回 same_station: %+v", out.Reasons)
+		}
+		if err := algo.ValidatePlan(in, out); err != nil {
+			t.Fatalf("校验失败: %v", err)
+		}
+	})
+
+	t.Run("绕行超限输出 detour_over_limit", func(t *testing.T) {
+		g := overLimitGraph()
+		in := planInput(g, "S", "G")
+		in.Dynamic.Congestion = map[string]float64{"E-SM": 0.2}
+		in.Params["maxDetourRatio"] = 1.5
+		out, err := p.Plan(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r *algo.DecisionReason
+		for i := range out.Reasons {
+			if out.Reasons[i].Code == algo.PlanReasonDetourOverLimit {
+				r = &out.Reasons[i]
+			}
+		}
+		if r == nil {
+			t.Fatalf("应输出 detour_over_limit: %+v", out.Reasons)
+		}
+		for _, key := range []string{"baselineLengthM", "actualLengthM", "maxDetourRatio"} {
+			if _, ok := r.Detail[key]; !ok {
+				t.Fatalf("Detail 缺少 %s: %+v", key, r.Detail)
+			}
+		}
+		if err := algo.ValidatePlan(in, out); err != nil {
+			t.Fatalf("校验失败: %v", err)
+		}
+	})
+
 	t.Run("全部途经点相同输出 same_station", func(t *testing.T) {
 		g := simpleFloor()
 		in := planInput(g, "S", "S")
