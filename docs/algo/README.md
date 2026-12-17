@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 上游契约 | `algorithm-contracts.md`（RCS-ALG-CT-001 **v1.4**，实现基线 v1.3；v1.4 为 G-31/G-32 登记） |
+| 上游契约 | `algorithm-contracts.md`（RCS-ALG-CT-001 **v1.5**，含 2.6 输出生命周期、G-31～G-34、RG-01） |
 | 上游需求 | REQ-ALG-001/003、REQ-SCH-001/002/003/004/005/006、REQ-CHG-001/002、REQ-NFR-002 |
 | 代码位置 | `internal/algo`（公共契约/校验）、`internal/algo/plugins/<kind>/<name>`（四类插件） |
 | 技术栈 | Golang 1.25，零第三方依赖 |
@@ -137,3 +137,4 @@ go test ./... -run '^$' -bench . -benchtime=20x
 | v1.1 | 2026-12-17 | 对齐契约 v1.1 裁定：G-12 电梯缺失=不可用（跳过 + 无可用电梯无解 + 兜底仅补 0 值）、G-10 移除 `cacheTTLSec`、G-17 删除 `oneway_conflict` 常量；新增 4 个路径夹具与 1 个参数快照断言 |
 | v1.2 | 2026-12-17 | 对齐契约 v1.2：新增 `same_station` 原因码与 PH-10（Reasons ≥1/白名单/同站必含、非全同不得含），同站返回单段零边；ALG-012 按“单对象 ≤1MiB + 累计预算”判定通过 |
 | v1.3 | 2026-12-17 | 对齐契约 v1.3：白名单移除 `no_path`、补回 `detour_over_limit`（Detail 三键）；`same_station` 按三元组判等；PH-10 增加零边结构校验；管制改 2 槽环形工作区（稳态 7 allocs/op、1.06KB/op、p99 0.70–1.15ms）；A* 分块扩容单次 ≤448KiB 并补 `-memprofile` 证据 |
+| v1.5 | 2026-12-17 | 对齐契约 v1.5：输出生命周期 OL-1～OL-6（OL-2 一次调用宽限夹具、OL-3/OL-4 同周期消费或深拷贝）；零值插件返回错误不 panic（G-34）；`docs/algorithm-contracts.md` 同步 v1.5 且 MD5 与共享一致（RG-01） |

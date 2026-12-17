@@ -2,6 +2,7 @@ package defaultpolicy
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
@@ -344,26 +345,106 @@ func itoa(v int) string {
 	return string(buf[i:])
 }
 
-// TestZeroValuePluginArbitrate 零值 Plugin{} 首次调用须惰性初始化工作区，不得 panic。
+// TestZeroValuePluginArbitrate 零值 Plugin{} 调用须返回错误且不 panic（契约 v1.5 G-34）。
 func TestZeroValuePluginArbitrate(t *testing.T) {
 	var p Plugin
 	in := baseInput(
 		req("v-1", algo.PriorityNormal, 100, []algo.LockRef{lock(algo.LockTypeStation, "S-1", algo.LockModeExclusive)}, nil),
 		req("v-2", algo.PriorityNormal, 100, []algo.LockRef{lock(algo.LockTypeStation, "S-1", algo.LockModeExclusive)}, nil),
 	)
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("零值插件不得 panic: %v", r)
+		}
+	}()
 	out, err := p.Arbitrate(context.Background(), in)
-	if err != nil {
-		t.Fatalf("零值插件调用失败: %v", err)
+	if err == nil || out != nil {
+		t.Fatalf("零值插件应返回错误且不产出结果: out=%+v err=%v", out, err)
 	}
-	if len(out.Grants) != 1 || len(out.Denials) != 1 {
-		t.Fatalf("零值插件应正常仲裁: grants=%d denials=%d", len(out.Grants), len(out.Denials))
+	// 未初始化实例重复调用仍须返回错误而非 panic。
+	if _, err := p.Arbitrate(context.Background(), in); err == nil {
+		t.Fatal("零值插件重复调用应继续返回错误")
 	}
-	// 第二次调用复用同一工作区，仍须正常。
-	if _, err := p.Arbitrate(context.Background(), in); err != nil {
-		t.Fatalf("零值插件重复调用失败: %v", err)
-	}
-	// New() 与零值等价，均可用。
+	// New() 构造的实例正常工作。
 	if _, err := New().Arbitrate(context.Background(), in); err != nil {
 		t.Fatalf("New() 插件调用失败: %v", err)
+	}
+}
+
+// cloneTrafficOutput 宿主侧深拷贝（契约 v1.5 OL-4）：切片重建、元素值复制、map 重建。
+func cloneTrafficOutput(in *algo.TrafficOutput) *algo.TrafficOutput {
+	if in == nil {
+		return nil
+	}
+	out := &algo.TrafficOutput{
+		Grants:    make([]algo.Grant, len(in.Grants)),
+		Denials:   make([]algo.Denial, len(in.Denials)),
+		Yields:    make([]algo.Yield, len(in.Yields)),
+		Rollbacks: make([]algo.Rollback, len(in.Rollbacks)),
+		Deadlocks: make([]algo.DeadlockResolution, len(in.Deadlocks)),
+		Reasons:   make(map[string]string, len(in.Reasons)),
+		Meta:      make(map[string]any, len(in.Meta)),
+	}
+	for i, g := range in.Grants {
+		out.Grants[i] = g
+		out.Grants[i].Locks = append([]algo.LockRef(nil), g.Locks...)
+	}
+	copy(out.Denials, in.Denials)
+	for i, y := range in.Yields {
+		out.Yields[i] = y
+		out.Yields[i].Release = append([]algo.LockRef(nil), y.Release...)
+	}
+	for i, r := range in.Rollbacks {
+		out.Rollbacks[i] = r
+		out.Rollbacks[i].Release = append([]algo.LockRef(nil), r.Release...)
+	}
+	for i, d := range in.Deadlocks {
+		out.Deadlocks[i] = d
+		out.Deadlocks[i].Cycle = append([]string(nil), d.Cycle...)
+	}
+	for k, v := range in.Reasons {
+		out.Reasons[k] = v
+	}
+	for k, v := range in.Meta {
+		out.Meta[k] = v
+	}
+	return out
+}
+
+// TestOutputLifecycleGraceOL2 OL-2：已返回输出至少在下一次调用开始前不被改写；
+// OL-4：宿主深拷贝后再调用 3 次，副本不变。
+func TestOutputLifecycleGraceOL2(t *testing.T) {
+	p := New()
+	in1 := baseInput(
+		req("v-1", algo.PriorityNormal, 100, []algo.LockRef{lock(algo.LockTypeStation, "S-1", algo.LockModeExclusive)}, nil),
+	)
+	o1, err := p.Arbitrate(context.Background(), in1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o1.Grants) != 1 || o1.Grants[0].VehicleID != "v-1" {
+		t.Fatalf("首次输出异常: %+v", o1.Grants)
+	}
+	snap := cloneTrafficOutput(o1)
+
+	// 第 2 次调用不得改写 O1（OL-2 一次调用宽限）。
+	in2 := baseInput(req("v-9", algo.PriorityNormal, 100, []algo.LockRef{lock(algo.LockTypeStation, "S-9", algo.LockModeExclusive)}, nil))
+	if _, err := p.Arbitrate(context.Background(), in2); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(o1, snap) {
+		t.Fatalf("OL-2 违约：下一次调用前输出被改写: got %+v want %+v", o1, snap)
+	}
+
+	// 宿主深拷贝后继续调用 3 次，副本不得变化（OL-4）。
+	host := cloneTrafficOutput(o1)
+	in3 := baseInput(req("v-7", algo.PriorityNormal, 100, []algo.LockRef{lock(algo.LockTypeStation, "S-7", algo.LockModeExclusive)}, nil))
+	for i := 0; i < 3; i++ {
+		if _, err := p.Arbitrate(context.Background(), in3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !reflect.DeepEqual(host, snap) {
+		t.Fatalf("OL-4 违约：宿主深拷贝被后续调用改写: got %+v want %+v", host, snap)
 	}
 }
