@@ -152,6 +152,66 @@ func ValidatePlan(in *PlanInput, out *PlanOutput) error {
 	if !nearEqual(sumEta, out.EtaSec) {
 		return invalid("PH-9", "EtaSec %.9f ≠ 段和 %.9f", out.EtaSec, sumEta)
 	}
+	// PH-10 Reasons 非空、白名单与同站零边结构（裁定 G-30）
+	return validatePlanReasons(in, out)
+}
+
+var planReasonWhitelist = map[string]bool{
+	PlanReasonRoadClassPreferred: true,
+	PlanReasonDetourCongestion:   true,
+	PlanReasonDetourOverLimit:    true,
+	PlanReasonElevatorLowWait:    true,
+	PlanReasonSameStation:        true,
+}
+
+// allWaypointsSame 按 (mapId, stationId, floorId) 判等（algorithm-contracts 4.3）。
+func allWaypointsSame(in *PlanInput) bool {
+	first := in.Waypoints[0].Station
+	for _, wp := range in.Waypoints[1:] {
+		if wp.Station.StationID != first.StationID || wp.Station.FloorID != first.FloorID ||
+			wp.Station.MapID != first.MapID {
+			return false
+		}
+	}
+	return true
+}
+
+func validatePlanReasons(in *PlanInput, out *PlanOutput) error {
+	if len(out.Reasons) == 0 {
+		return invalid("PH-10", "Reasons 至少 1 条")
+	}
+	hasSame := false
+	for _, r := range out.Reasons {
+		if !planReasonWhitelist[r.Code] {
+			return invalid("PH-10", "原因码 %q 不在白名单", r.Code)
+		}
+		if r.Code == PlanReasonSameStation {
+			hasSame = true
+		}
+	}
+	if allWaypointsSame(in) {
+		if !hasSame {
+			return invalid("PH-10", "全部途经点相同但缺少 same_station 原因")
+		}
+		if len(out.Segments) != 1 {
+			return invalid("PH-10", "同站路径必须为单段，实际 %d 段", len(out.Segments))
+		}
+		seg := out.Segments[0]
+		if len(seg.Stations) != 1 || len(seg.Edges) != 0 {
+			return invalid("PH-10", "同站路径必须为单站零边")
+		}
+		if !nearEqual(seg.Cost, 0) || !nearEqual(seg.EtaSec, 0) || !nearEqual(seg.LengthM, 0) ||
+			!nearEqual(out.TotalCost, 0) || !nearEqual(out.EtaSec, 0) || !nearEqual(out.LengthM, 0) {
+			return invalid("PH-10", "同站路径 Cost/EtaSec/LengthM 必须为 0")
+		}
+		if len(out.ElevatorChoices) != 0 {
+			return invalid("PH-10", "同站路径不得包含电梯选择")
+		}
+		return nil
+	}
+	if hasSame {
+		return invalid("PH-10", "途经点不全相同却返回 same_station")
+	}
 	return nil
 }
 

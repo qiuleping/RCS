@@ -37,11 +37,13 @@ const (
 	DenialPriorityLower = "priority_lower"
 	DenialDeadlockAvoid = "deadlock_avoid"
 	DenialCapacityFull  = "capacity_full"
+	DenialRetryAfter    = "retry_after"
 
 	PlanReasonRoadClassPreferred = "road_class_preferred"
 	PlanReasonDetourCongestion   = "detour_congestion"
+	PlanReasonDetourOverLimit    = "detour_over_limit"
 	PlanReasonElevatorLowWait    = "elevator_low_wait"
-	PlanReasonNoPath             = "no_path"
+	PlanReasonSameStation        = "same_station"
 
 	ElevatorStateIdle     = "idle"
 	ElevatorStateRunning  = "running"

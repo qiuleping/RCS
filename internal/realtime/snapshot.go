@@ -3,11 +3,12 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/qiuleping/RCS/internal/platform/rdb"
 	"github.com/qiuleping/RCS/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
 type Snapshot struct {
@@ -35,7 +36,7 @@ func BuildSnapshot(ctx context.Context, s *store.Store, mapID string) (*Snapshot
 	if err != nil {
 		return nil, err
 	}
-	alarms, err := s.ListAlarms(ctx, mapID, nil, nil, "", "", time.Time{})
+	alarms, err := s.ListAlarms(ctx, store.AlarmFilter{MapID: mapID, Limit: 100})
 	if err != nil {
 		return nil, err
 	}
@@ -58,22 +59,51 @@ func AppendRT(ctx context.Context, c *redis.Client, env string, ev Event, maxLen
 		return err
 	}
 	return c.XAdd(ctx, &redis.XAddArgs{Stream: rdb.RTStreamKey(env, ev.MapID), MaxLen: maxLen, Approx: true,
-		Values: map[string]any{"event": string(raw), "type": ev.Type}}).Err()
+		Values: map[string]any{"event": string(raw), "type": ev.Topic}}).Err()
 }
 
-// ReadSince 供轮询兜底：XRANGE 读取 since 之后的事件。
+// ReadSince 断线续传：lastEventId 为事件 ID（契约 6.1/6.4），
+// 扫描 rt:stream 找到该事件后返回其后的增量；找不到返回空由调用方下发 snapshot。
 func ReadSince(ctx context.Context, c *redis.Client, env, mapID, since string, limit int64) ([]Event, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	start := "(" + since
 	if since == "" {
-		start = "-"
+		msgs, err := c.XRangeN(ctx, rdb.RTStreamKey(env, mapID), "-", "+", limit).Result()
+		if err != nil {
+			return nil, err
+		}
+		return decodeEvents(msgs), nil
 	}
-	msgs, err := c.XRangeN(ctx, rdb.RTStreamKey(env, mapID), start, "+", limit).Result()
+	// 兼容旧客户端以 Redis Stream ID 作为游标。
+	if isStreamID(since) {
+		msgs, err := c.XRangeN(ctx, rdb.RTStreamKey(env, mapID), "("+since, "+", limit).Result()
+		if err != nil {
+			return nil, err
+		}
+		return decodeEvents(msgs), nil
+	}
+	msgs, err := c.XRangeN(ctx, rdb.RTStreamKey(env, mapID), "-", "+", 5000).Result()
 	if err != nil {
 		return nil, err
 	}
+	for i, m := range msgs {
+		raw, ok := m.Values["event"].(string)
+		if !ok {
+			continue
+		}
+		var ev Event
+		if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+			continue
+		}
+		if ev.EventID == since {
+			return decodeEvents(msgs[i+1:]), nil
+		}
+	}
+	return nil, nil
+}
+
+func decodeEvents(msgs []redis.XMessage) []Event {
 	out := make([]Event, 0, len(msgs))
 	for _, m := range msgs {
 		raw, ok := m.Values["event"].(string)
@@ -85,5 +115,21 @@ func ReadSince(ctx context.Context, c *redis.Client, env, mapID, since string, l
 			out = append(out, ev)
 		}
 	}
-	return out, nil
+	return out
+}
+
+func isStreamID(s string) bool {
+	dash := strings.IndexByte(s, '-')
+	if dash <= 0 || dash == len(s)-1 {
+		return false
+	}
+	for i, r := range s {
+		if i == dash {
+			continue
+		}
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }

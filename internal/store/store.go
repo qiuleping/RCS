@@ -16,7 +16,38 @@ import (
 var (
 	ErrNotFound = errors.New("not found")
 	ErrConflict = errors.New("conflict")
+	// ErrVersionConflict 草稿版本号乐观锁冲突（api-contract 4.2.10 → RCS-1002）。
+	ErrVersionConflict = errors.New("version conflict")
+	// ErrNoChannel 无可用通知渠道（api-contract 4.2.8 → RCS-4001）。
+	ErrNoChannel = errors.New("no notify channel")
+	// ErrElevatorUnavailable 电梯离线/禁用/故障（api-contract 4.2.9 → RCS-3002）。
+	ErrElevatorUnavailable = errors.New("elevator unavailable")
+	// ErrFloorNotServed 楼层不在 servedFloors（api-contract 4.2.9 → RCS-4001）。
+	ErrFloorNotServed = errors.New("floor not served")
 )
+
+// VersionConflictError 携带当前草稿版本，供前端刷新后重试。
+type VersionConflictError struct {
+	Current int64
+}
+
+func (e *VersionConflictError) Error() string { return "draft version conflict" }
+func (e *VersionConflictError) Is(target error) bool {
+	return target == ErrVersionConflict
+}
+
+// PublishValidationError 地图发布校验未通过：blocking → RCS-3003，仅 warnings → RCS-3005。
+type PublishValidationError struct {
+	Blocking []MapIssue
+	Warnings []MapIssue
+}
+
+func (e *PublishValidationError) Error() string {
+	if len(e.Blocking) > 0 {
+		return "map has blocking issues"
+	}
+	return "map has warnings"
+}
 
 type Store struct {
 	PG  *pgxpool.Pool

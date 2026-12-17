@@ -55,20 +55,20 @@ type ElevatorTrip struct {
 }
 
 type AreaView struct {
-	AreaID            string      `json:"areaId"`
-	FloorID           int         `json:"floorId"`
-	Name              string      `json:"name"`
-	ParentAreaID      string      `json:"parentAreaId"`
-	Boundary          [][]float64 `json:"boundary"`
-	Capacity          int         `json:"capacity"`
-	State             string      `json:"state"`
-	StateReason       string      `json:"stateReason"`
-	StateChangedAt    string      `json:"stateChangedAt"`
-	StateChangedBy    string      `json:"stateChangedBy"`
-	AllowedVehicleTypes []string  `json:"allowedVehicleTypes"`
-	VehiclesInArea    int         `json:"vehiclesInArea"`
-	ClearingProgress  int         `json:"clearingProgress"`
-	MapID             string      `json:"mapId"`
+	AreaID              string      `json:"areaId"`
+	FloorID             int         `json:"floorId"`
+	Name                string      `json:"name"`
+	ParentAreaID        string      `json:"parentAreaId"`
+	Boundary            [][]float64 `json:"boundary"`
+	Capacity            int         `json:"capacity"`
+	State               string      `json:"state"`
+	StateReason         string      `json:"stateReason"`
+	StateChangedAt      string      `json:"stateChangedAt"`
+	StateChangedBy      string      `json:"stateChangedBy"`
+	AllowedVehicleTypes []string    `json:"allowedVehicleTypes"`
+	VehiclesInArea      int         `json:"vehiclesInArea"`
+	ClearingProgress    int         `json:"clearingProgress"`
+	MapID               string      `json:"mapId"`
 }
 
 func (s *Store) ListResources(ctx context.Context, mapID, typ, state string) ([]Resource, error) {
@@ -151,10 +151,11 @@ func (s *Store) SetResourceState(ctx context.Context, id, state, actor, ip, ua s
 
 const elevatorSelect = `SELECT e.id::text, e.map_id::text, e.code, e.served_floors, e.capacity, COALESCE(e.current_floor,0),
 	COALESCE(e.door_state,'closed'), COALESCE(e.direction,'idle'), e.state,
-	CASE WHEN e.state='offline' THEN 'offline' ELSE 'online' END, e.timeout_config,
+	COALESCE(r.comm_state, CASE WHEN e.state='offline' THEN 'offline' ELSE 'online' END), e.timeout_config,
 	COALESCE((SELECT st.station_id FROM rcs.map_station st WHERE st.map_id=e.map_id AND st.elevator_id=e.id::text AND st.type='elevator_hall' ORDER BY st.floor_id LIMIT 1),''),
 	COALESCE((SELECT st.station_id FROM rcs.map_station st WHERE st.map_id=e.map_id AND st.elevator_id=e.id::text AND st.type='elevator_inside' ORDER BY st.floor_id LIMIT 1),'')
-	FROM rcs.elevator e`
+	FROM rcs.elevator e
+	LEFT JOIN rcs.resource r ON r.map_id=e.map_id AND r.type='elevator' AND r.code=e.code`
 
 func (s *Store) ListElevators(ctx context.Context, mapID string) ([]ElevatorView, error) {
 	rows, err := s.PG.Query(ctx, elevatorSelect+` WHERE ($1='' OR e.map_id::text=$1) ORDER BY e.code`, mapID)
@@ -216,39 +217,122 @@ func (s *Store) GetElevator(ctx context.Context, id string) (*ElevatorView, erro
 	return e, rows.Err()
 }
 
-// ManualElevator 人工介入：改状态/楼层/门（ELEV-006）。
-func (s *Store) ManualElevator(ctx context.Context, id, state, door, direction, phase string, floor int, actor, ip, ua string) (*ElevatorView, error) {
+// ManualElevator 人工介入：action = call / confirm_floor / release（裁定 C-05）。
+func (s *Store) ManualElevator(ctx context.Context, id, action string, floor int, reason, actor, ip, ua string) (*ElevatorView, error) {
 	before, err := s.GetElevator(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.Tx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE rcs.elevator SET
-			state = COALESCE(NULLIF($2,''), state),
-			door_state = COALESCE(NULLIF($3,''), door_state),
-			direction = COALESCE(NULLIF($4,''), direction),
-			current_floor = CASE WHEN $5 > 0 THEN $5 ELSE current_floor END,
-			updated_at=now() WHERE id=$1`, id, state, door, direction, floor); err != nil {
-			return err
+	switch before.State {
+	case "offline", "disabled", "fault":
+		return nil, fmt.Errorf("%w: 电梯当前状态为 %s", ErrElevatorUnavailable, before.State)
+	}
+	if action == "call" || action == "confirm_floor" {
+		if floor <= 0 || !containsIntValue(before.ServedFloors, floor) {
+			return nil, fmt.Errorf("%w: 楼层 %d 不在服务楼层内", ErrFloorNotServed, floor)
 		}
-		if phase != "" {
-			if _, err := tx.Exec(ctx, `UPDATE rcs.elevator SET timeout_config = jsonb_set(timeout_config, '{phase}', to_jsonb($2::text), true) WHERE id=$1`, id, phase); err != nil {
+	}
+	if err := s.Tx(ctx, func(tx pgx.Tx) error {
+		var err error
+		switch action {
+		case "call":
+			dir := "idle"
+			if floor > before.CurrentFloor {
+				dir = "up"
+			} else if floor < before.CurrentFloor {
+				dir = "down"
+			}
+			_, err = tx.Exec(ctx, `UPDATE rcs.elevator SET state='running', door_state='closed', direction=$2,
+				current_floor=$3, updated_at=now() WHERE id=$1`, id, dir, floor)
+		case "confirm_floor":
+			_, err = tx.Exec(ctx, `UPDATE rcs.elevator SET current_floor=$2, updated_at=now() WHERE id=$1`, id, floor)
+		case "release":
+			if _, err = tx.Exec(ctx, `UPDATE rcs.elevator SET state='idle', direction='idle', door_state='closed',
+				updated_at=now() WHERE id=$1`, id); err != nil {
 				return err
 			}
+			_, err = tx.Exec(ctx, `UPDATE rcs.resource_occupancy o SET released_at=now(), release_reason='elevator manual release'
+				FROM rcs.resource r WHERE r.id=o.resource_id AND r.map_id=$1 AND r.type='elevator' AND r.code=$2
+				AND o.released_at IS NULL`, before.MapID, before.Code)
+		default:
+			return fmt.Errorf("%w: 不支持的 action %s", ErrConflict, action)
+		}
+		if err != nil {
+			return err
 		}
 		if err := InsertAudit(ctx, tx, actor, "elevator.manual", "elevator", id,
 			map[string]any{"state": before.State, "floor": before.CurrentFloor},
-			map[string]any{"state": state, "door": door, "direction": direction, "phase": phase, "floor": floor}, "", ip, ua); err != nil {
+			map[string]any{"action": action, "floor": floor}, reason, ip, ua); err != nil {
 			return err
 		}
-		ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d", time.Now().UnixNano()), "type": "elevator.state", "version": 1,
+		ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d", time.Now().UnixNano()), "type": "elevator.phase", "version": 1,
 			"occurredAt": NowISO(), "mapId": before.MapID, "shardKey": before.MapID,
-			"payload": map[string]any{"elevatorId": id, "state": state, "doorState": door, "direction": direction, "currentFloor": floor, "phase": phase}}
+			"payload": map[string]any{"elevatorId": id, "action": action, "floor": floor, "reason": reason}}
 		return InsertOutbox(ctx, tx, ev["eventId"].(string), "ev:resource", before.MapID, ev)
 	}); err != nil {
 		return nil, err
 	}
 	return s.GetElevator(ctx, id)
+}
+
+func containsIntValue(list []int, v int) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+type AreaVehicle struct {
+	VehicleID string `json:"vehicleId"`
+	Code      string `json:"code"`
+	Status    string `json:"status"`
+	StationID string `json:"stationId"`
+}
+
+type AreaVehicles struct {
+	MapID            string        `json:"mapId"`
+	AreaID           string        `json:"areaId"`
+	State            string        `json:"state"`
+	VehiclesInArea   int           `json:"vehiclesInArea"`
+	ClearingProgress int           `json:"clearingProgress"`
+	Vehicles         []AreaVehicle `json:"vehicles"`
+}
+
+func (s *Store) AreaVehicles(ctx context.Context, mapID, areaID string) (*AreaVehicles, error) {
+	out := &AreaVehicles{MapID: mapID, AreaID: areaID, Vehicles: []AreaVehicle{}}
+	var changedAt *time.Time
+	if err := s.PG.QueryRow(ctx, `SELECT state, state_changed_at FROM rcs.map_area WHERE map_id=$1 AND area_id=$2`,
+		mapID, areaID).Scan(&out.State, &changedAt); err != nil {
+		if pgErrNotFound(err) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if changedAt != nil && out.State == "clearing" {
+		p := int(time.Since(*changedAt).Seconds() / 60 * 100)
+		if p > 100 {
+			p = 100
+		}
+		out.ClearingProgress = p
+	}
+	rows, err := s.PG.Query(ctx, `SELECT id::text, code, status, COALESCE(position->>'stationId','')
+		FROM rcs.vehicle WHERE map_id=$1 AND COALESCE(position->>'areaId','')=$2 AND deleted_at IS NULL ORDER BY code`,
+		mapID, areaID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v AreaVehicle
+		if err := rows.Scan(&v.VehicleID, &v.Code, &v.Status, &v.StationID); err != nil {
+			return nil, err
+		}
+		out.Vehicles = append(out.Vehicles, v)
+	}
+	out.VehiclesInArea = len(out.Vehicles)
+	return out, rows.Err()
 }
 
 func (s *Store) ListAreas(ctx context.Context, mapID string) ([]AreaView, error) {

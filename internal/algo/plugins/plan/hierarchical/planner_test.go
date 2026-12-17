@@ -457,3 +457,37 @@ func hasReason(out *algo.PlanOutput, code string) bool {
 	}
 	return false
 }
+
+func TestPlanSameStationAndServedFloors(t *testing.T) {
+	p := New()
+
+	t.Run("同站零边且含same_station", func(t *testing.T) {
+		g := simpleFloor()
+		in := planInput(g, "S", "S")
+		out, err := p.Plan(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Segments) != 1 || len(out.Segments[0].Stations) != 1 || len(out.Segments[0].Edges) != 0 {
+			t.Fatalf("同站应为单段零边: %s", describe(out))
+		}
+		if !hasReason(out, algo.PlanReasonSameStation) {
+			t.Fatalf("缺少 same_station 原因: %+v", out.Reasons)
+		}
+		if err := algo.ValidatePlan(in, out); err != nil {
+			t.Fatalf("PH-10 校验失败: %v", err)
+		}
+	})
+
+	t.Run("ServedFloors不含目标层不选该梯", func(t *testing.T) {
+		g := twoFloor()
+		in := planInput(g, "S", "G")
+		in.Elevators = []algo.ElevatorOption{
+			{ElevatorID: "EL-1", ServedFloors: []int{1}, State: algo.ElevatorStateIdle, EstWaitSec: 1, EstRideSec: 10},
+			{ElevatorID: "EL-2", ServedFloors: []int{1}, State: algo.ElevatorStateIdle, EstWaitSec: 1, EstRideSec: 10},
+		}
+		if _, err := p.Plan(context.Background(), in); !algo.IsNoPath(err) {
+			t.Fatalf("ServedFloors 不含目标层时应无解，实际 %v", err)
+		}
+	})
+}

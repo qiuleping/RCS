@@ -105,7 +105,7 @@ func (s *Server) handleTaskPriority(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !domain.Contains(domain.Priorities, req.Priority) {
-		httpx.Fail(w, r, httpx.Unprocessable("RCS-1002", "priority 取值非法"))
+		httpx.Fail(w, r, httpx.BadRequest("priority 取值非法"))
 		return
 	}
 	task, err := s.Store.SetTaskPriority(r.Context(), r.PathValue("id"), req.Priority, httpx.Actor(r.Context()), "调整优先级为 "+req.Priority)
@@ -128,8 +128,8 @@ func (s *Server) handleManualFinish(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, err)
 		return
 	}
-	if len([]rune(req.Reason)) < 2 {
-		httpx.Fail(w, r, httpx.Unprocessable("RCS-1003", "人工完成必须填写原因"))
+	if len([]rune(req.Reason)) < 1 || len([]rune(req.Reason)) > 200 {
+		httpx.Fail(w, r, httpx.BadRequest("人工完成必须填写原因（1..200 字）"))
 		return
 	}
 	task, err := s.Store.GetTask(r.Context(), r.PathValue("id"))

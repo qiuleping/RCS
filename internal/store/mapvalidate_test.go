@@ -22,7 +22,7 @@ func TestValidateGraphOK(t *testing.T) {
 			{StationID: "S1", FloorID: 1, AreaID: "A1", Type: "work", X: 0, Y: 0},
 			{StationID: "S2", FloorID: 1, AreaID: "A1", Type: "work", X: 10, Y: 0},
 		},
-		Edges: []space.Edge{{EdgeID: "E1", FromStation: "S1", ToStation: "S2", Direction: "bidirectional", LengthM: 10, CostWeight: 1}},
+		Edges:     []space.Edge{{EdgeID: "E1", FromStation: "S1", ToStation: "S2", Direction: "bidirectional", LengthM: 10, CostWeight: 1}},
 		Locations: []space.Location{{LocationID: "L1", StationID: "S1", FloorID: 1, Status: "free"}},
 		Areas:     []space.Area{{AreaID: "A1", FloorID: 1, Capacity: 10}},
 	}
@@ -38,8 +38,8 @@ func TestValidateGraphBlocking(t *testing.T) {
 		Stations: []space.Station{
 			{StationID: "S1", FloorID: 1, AreaID: "A1", Type: "work", X: 0, Y: 0},
 			{StationID: "S2", FloorID: 1, AreaID: "A1", Type: "work", X: 10, Y: 0},
-			{StationID: "S3", FloorID: 1, AreaID: "A1", Type: "work", X: 20, Y: 0},   // 孤立
-			{StationID: "S4", FloorID: 1, AreaID: "A1", Type: "work", X: 0, Y: 0},    // 与 S1 重坐标
+			{StationID: "S3", FloorID: 1, AreaID: "A1", Type: "work", X: 20, Y: 0},          // 孤立
+			{StationID: "S4", FloorID: 1, AreaID: "A1", Type: "work", X: 0, Y: 0},           // 与 S1 重坐标
 			{StationID: "H1", FloorID: 1, AreaID: "A1", Type: "elevator_hall", X: 30, Y: 0}, // 未绑电梯
 		},
 		Edges: []space.Edge{
@@ -49,15 +49,15 @@ func TestValidateGraphBlocking(t *testing.T) {
 		Areas:     []space.Area{{AreaID: "A1", FloorID: 1, Capacity: 0}},
 	}
 	res := ValidateGraph(g)
-	for _, code := range []string{"MAP-001", "MAP-003", "MAP-005", "MAP-006", "MAP-008"} {
+	for _, code := range []string{"MAP-E01", "MAP-E03", "MAP-E05", "MAP-E06", "MAP-E08"} {
 		if !hasCode(res.Blocking, code) {
 			t.Errorf("期望出现阻断 %s，实际: %+v", code, res.Blocking)
 		}
 	}
-	if !hasCode(res.Warnings, "MAP-W01") && !hasCode(res.Warnings, "MAP-W03") {
+	if !hasCode(res.Warnings, "MAP-W01") && !hasCode(res.Warnings, "MAP-W04") {
 		t.Errorf("期望出现警告，实际: %+v", res.Warnings)
 	}
-	if res.Scanned["stations"] != 5 || res.Scanned["edges"] != 1 {
-		t.Errorf("扫描统计不一致: %+v", res.Scanned)
+	if res.Stats.Stations != 5 || res.Stats.Edges != 1 {
+		t.Errorf("扫描统计不一致: %+v", res.Stats)
 	}
 }

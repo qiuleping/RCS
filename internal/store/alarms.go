@@ -10,82 +10,148 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// ErrExportTooLarge 导出条数超过契约上限（api-contract 4.2.8 → RCS-4002）。
+var ErrExportTooLarge = fmt.Errorf("%w: 导出条数超过上限", ErrConflict)
+
 type Alarm struct {
-	ID          string     `json:"id"`
-	RuleID      string     `json:"ruleId"`
-	MapID       string     `json:"mapId"`
-	Level       string     `json:"level"`
-	ObjectType  string     `json:"objectType"`
-	ObjectID    string     `json:"objectId"`
-	ObjectLabel string     `json:"objectLabel"`
-	TaskID      string     `json:"taskId"`
-	Title       string     `json:"title"`
-	Detail      string     `json:"detail"`
-	Status      string     `json:"status"`
-	FirstAt     time.Time  `json:"firstAt"`
-	LastAt      time.Time  `json:"lastAt"`
-	Count       int        `json:"count"`
-	AckedBy     string     `json:"ackedBy"`
-	AckedAt     *time.Time `json:"ackedAt"`
-	ClosedBy    string     `json:"closedBy"`
-	ClosedAt    *time.Time `json:"closedAt"`
-	CloseReason string     `json:"closeReason"`
+	ID              string         `json:"id"`
+	RuleID          string         `json:"ruleId"`
+	MapID           string         `json:"mapId"`
+	Level           string         `json:"level"`
+	ObjectType      string         `json:"objectType"`
+	ObjectID        string         `json:"objectId"`
+	ObjectLabel     string         `json:"objectLabel"`
+	TaskID          *string        `json:"taskId"`
+	Title           string         `json:"title"`
+	Detail          map[string]any `json:"detail"`
+	Status          string         `json:"status"`
+	FirstAt         time.Time      `json:"firstAt"`
+	LastAt          time.Time      `json:"lastAt"`
+	Count           int            `json:"count"`
+	AckedBy         *string        `json:"ackedBy"`
+	AckedAt         *time.Time     `json:"ackedAt"`
+	ClosedBy        *string        `json:"closedBy"`
+	ClosedAt        *time.Time     `json:"closedAt"`
+	CloseReason     *string        `json:"closeReason"`
+	SuppressedUntil *time.Time     `json:"suppressedUntil"`
 }
 
 type AlarmLog struct {
+	ID       int64          `json:"id"`
 	Action   string         `json:"action"`
-	Operator string         `json:"operator"`
+	Operator *string        `json:"operator"`
 	At       time.Time      `json:"at"`
 	Detail   map[string]any `json:"detail,omitempty"`
 }
 
 type AlarmNotify struct {
-	Channel   string     `json:"channel"`
-	Type      string     `json:"type"`
-	State     string     `json:"state"`
-	Attempts  int        `json:"attempts"`
-	LastError string     `json:"lastError"`
-	SentAt    *time.Time `json:"sentAt"`
+	ID          int64      `json:"id"`
+	ChannelID   string     `json:"channelId"`
+	ChannelName string     `json:"channelName"`
+	State       string     `json:"state"`
+	Attempts    int        `json:"attempts"`
+	LastError   *string    `json:"lastError"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	SentAt      *time.Time `json:"sentAt"`
 }
 
+// AlarmDetail 告警详情四段：顶层 summary + rule + logs[] + notify[]（裁定 C-03）。
 type AlarmDetail struct {
 	Alarm
+	Rule   *AlarmRule    `json:"rule"`
 	Logs   []AlarmLog    `json:"logs"`
 	Notify []AlarmNotify `json:"notify"`
 }
 
 type AlarmRule struct {
-	ID           string  `json:"id"`
-	Code         string  `json:"code"`
-	Name         string  `json:"name"`
-	Metric       string  `json:"metric"`
-	Operator     string  `json:"operator"`
-	Threshold    float64 `json:"threshold"`
-	DurationSec  int     `json:"durationSec"`
-	Level        string  `json:"level"`
-	SuppressSec  int     `json:"suppressSec"`
-	EscalateSec  *int    `json:"escalateSec"`
-	Channels     []string `json:"channels"`
-	IsEnabled    bool    `json:"isEnabled"`
-	Scope        string  `json:"scope"`
+	ID          string   `json:"id"`
+	Code        string   `json:"code"`
+	Name        string   `json:"name"`
+	Metric      string   `json:"metric"`
+	Operator    string   `json:"operator"`
+	Threshold   float64  `json:"threshold"`
+	DurationSec int      `json:"durationSec"`
+	Level       string   `json:"level"`
+	SuppressSec int      `json:"suppressSec"`
+	EscalateSec *int     `json:"escalateSec"`
+	Channels    []string `json:"channels"`
+	IsEnabled   bool     `json:"isEnabled"`
+}
+
+// AlarmFilter 告警列表/导出筛选（api-contract 4.1、4.2.8）。
+type AlarmFilter struct {
+	MapID      string
+	Levels     []string
+	Statuses   []string
+	ObjectType string
+	ObjectID   string
+	Keyword    string
+	From       time.Time
+	To         time.Time
+	Limit      int
+}
+
+// AlarmExportRow 导出列（api-contract 4.2.8，脱敏：不含 detail）。
+type AlarmExportRow struct {
+	ID          string
+	Level       string
+	Status      string
+	ObjectType  string
+	ObjectID    string
+	Title       string
+	FirstAt     time.Time
+	LastAt      time.Time
+	Count       int
+	AckedBy     string
+	AckedAt     *time.Time
+	ClosedBy    string
+	ClosedAt    *time.Time
+	CloseReason string
 }
 
 const alarmSelect = `
 	SELECT a.id::text, COALESCE(a.rule_id::text,''), COALESCE(a.map_id::text,''), a.level, a.object_type, a.object_id,
-	       COALESCE(a.task_id::text,''), a.title,
-	       CASE WHEN jsonb_typeof(a.detail)='string' THEN a.detail #>> '{}' ELSE COALESCE(a.detail->>'message', a.detail::text) END,
-	       a.status, a.first_at, a.last_at, a.count, COALESCE(a.acked_by,''), a.acked_at,
-	       COALESCE(a.closed_by,''), a.closed_at, COALESCE(a.close_reason,'')
+	       a.task_id::text, a.title, a.detail, a.status, a.first_at, a.last_at, a.count,
+	       a.acked_by, a.acked_at, a.closed_by, a.closed_at, a.close_reason,
+	       a.suppressed_until
 	FROM rcs.alarm a`
 
 func scanAlarm(row pgx.Row) (*Alarm, error) {
 	var a Alarm
+	var raw []byte
 	if err := row.Scan(&a.ID, &a.RuleID, &a.MapID, &a.Level, &a.ObjectType, &a.ObjectID, &a.TaskID, &a.Title,
-		&a.Detail, &a.Status, &a.FirstAt, &a.LastAt, &a.Count, &a.AckedBy, &a.AckedAt, &a.ClosedBy, &a.ClosedAt, &a.CloseReason); err != nil {
+		&raw, &a.Status, &a.FirstAt, &a.LastAt, &a.Count, &a.AckedBy, &a.AckedAt, &a.ClosedBy, &a.ClosedAt,
+		&a.CloseReason, &a.SuppressedUntil); err != nil {
 		return nil, err
 	}
+	a.Detail = decodeAlarmDetail(raw)
 	a.ObjectLabel = alarmObjectLabel(a.ObjectType, a.ObjectID)
 	return &a, nil
+}
+
+// decodeAlarmDetail 输出契约要求的对象结构（I-10：字符串 detail 改为对象）。
+func decodeAlarmDetail(raw []byte) map[string]any {
+	if len(raw) == 0 {
+		return map[string]any{}
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return map[string]any{}
+	}
+	switch d := v.(type) {
+	case map[string]any:
+		if d == nil {
+			return map[string]any{}
+		}
+		return d
+	case string:
+		if d == "" {
+			return map[string]any{}
+		}
+		return map[string]any{"message": d}
+	default:
+		return map[string]any{"message": d}
+	}
 }
 
 func alarmObjectLabel(objectType, objectID string) string {
@@ -111,7 +177,7 @@ func alarmObjectLabel(objectType, objectID string) string {
 	}
 }
 
-func (s *Store) ListAlarms(ctx context.Context, mapID string, levels, statuses []string, objectType, keyword string, from time.Time) ([]Alarm, error) {
+func (f AlarmFilter) where() (string, []any) {
 	var where []string
 	var args []any
 	add := func(cond string, vals ...any) {
@@ -121,29 +187,44 @@ func (s *Store) ListAlarms(ctx context.Context, mapID string, levels, statuses [
 		}
 		where = append(where, cond)
 	}
-	if mapID != "" {
-		add("a.map_id = ?::uuid", mapID)
+	if f.MapID != "" {
+		add("a.map_id = ?::uuid", f.MapID)
 	}
-	if len(levels) > 0 {
-		add("a.level = ANY(?)", levels)
+	if len(f.Levels) > 0 {
+		add("a.level = ANY(?)", f.Levels)
 	}
-	if len(statuses) > 0 {
-		add("a.status = ANY(?)", statuses)
+	if len(f.Statuses) > 0 {
+		add("a.status = ANY(?)", f.Statuses)
 	}
-	if objectType != "" {
-		add("a.object_type = ?", objectType)
+	if f.ObjectType != "" {
+		add("a.object_type = ?", f.ObjectType)
 	}
-	if keyword != "" {
-		add("(a.title ILIKE ? OR a.object_id ILIKE ?)", "%"+keyword+"%", "%"+keyword+"%")
+	if f.ObjectID != "" {
+		add("a.object_id = ?", f.ObjectID)
 	}
-	if !from.IsZero() {
-		add("a.last_at >= ?", from)
+	if f.Keyword != "" {
+		add("(a.title ILIKE ? OR a.object_id ILIKE ? OR a.close_reason ILIKE ?)", "%"+f.Keyword+"%", "%"+f.Keyword+"%", "%"+f.Keyword+"%")
 	}
-	sql := alarmSelect
-	if len(where) > 0 {
-		sql += " WHERE " + strings.Join(where, " AND ")
+	if !f.From.IsZero() {
+		add("a.last_at >= ?", f.From)
 	}
-	sql += " ORDER BY a.last_at DESC LIMIT 500"
+	if !f.To.IsZero() {
+		add("a.last_at <= ?", f.To)
+	}
+	if len(where) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(where, " AND "), args
+}
+
+func (s *Store) ListAlarms(ctx context.Context, f AlarmFilter) ([]Alarm, error) {
+	where, args := f.where()
+	limit := f.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 500
+	}
+	args = append(args, limit)
+	sql := alarmSelect + where + fmt.Sprintf(" ORDER BY a.last_at DESC LIMIT $%d", len(args))
 	rows, err := s.PG.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
@@ -163,6 +244,72 @@ func (s *Store) ListAlarms(ctx context.Context, mapID string, levels, statuses [
 	return out, rows.Err()
 }
 
+// PrepareAlarmExport 先做条数上限校验，再返回流式回调（HTTP 头可在写出前设置）。
+func (s *Store) PrepareAlarmExport(ctx context.Context, f AlarmFilter, maxRows int) (func(func(AlarmExportRow) error) error, error) {
+	where, args := f.where()
+	var total int
+	if err := s.PG.QueryRow(ctx, "SELECT count(*) FROM rcs.alarm a"+where, args...).Scan(&total); err != nil {
+		return nil, err
+	}
+	if maxRows > 0 && total > maxRows {
+		return nil, ErrExportTooLarge
+	}
+	sql := `SELECT a.id::text, a.level, a.status, a.object_type, a.object_id, a.title, a.first_at, a.last_at, a.count,
+	       COALESCE(a.acked_by,''), a.acked_at, COALESCE(a.closed_by,''), a.closed_at, COALESCE(a.close_reason,'')
+		FROM rcs.alarm a` + where + ` ORDER BY a.last_at DESC`
+	return func(fn func(AlarmExportRow) error) error {
+		rows, err := s.PG.Query(ctx, sql, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var r AlarmExportRow
+			if err := rows.Scan(&r.ID, &r.Level, &r.Status, &r.ObjectType, &r.ObjectID, &r.Title, &r.FirstAt, &r.LastAt,
+				&r.Count, &r.AckedBy, &r.AckedAt, &r.ClosedBy, &r.ClosedAt, &r.CloseReason); err != nil {
+				return err
+			}
+			if err := fn(r); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	}, nil
+}
+
+// StreamAlarms 游标扫描 + 流式回调，内存占用与导出行数无关（裁定 C-13）。
+func (s *Store) StreamAlarms(ctx context.Context, f AlarmFilter, maxRows int, fn func(AlarmExportRow) error) (int, error) {
+	where, args := f.where()
+	var total int
+	if err := s.PG.QueryRow(ctx, "SELECT count(*) FROM rcs.alarm a"+where, args...).Scan(&total); err != nil {
+		return 0, err
+	}
+	if maxRows > 0 && total > maxRows {
+		return total, ErrExportTooLarge
+	}
+	sql := `SELECT a.id::text, a.level, a.status, a.object_type, a.object_id, a.title, a.first_at, a.last_at, a.count,
+	       COALESCE(a.acked_by,''), a.acked_at, COALESCE(a.closed_by,''), a.closed_at, COALESCE(a.close_reason,'')
+		FROM rcs.alarm a` + where + ` ORDER BY a.last_at DESC`
+	rows, err := s.PG.Query(ctx, sql, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var r AlarmExportRow
+		if err := rows.Scan(&r.ID, &r.Level, &r.Status, &r.ObjectType, &r.ObjectID, &r.Title, &r.FirstAt, &r.LastAt,
+			&r.Count, &r.AckedBy, &r.AckedAt, &r.ClosedBy, &r.ClosedAt, &r.CloseReason); err != nil {
+			return n, err
+		}
+		n++
+		if err := fn(r); err != nil {
+			return n, err
+		}
+	}
+	return n, rows.Err()
+}
+
 func (s *Store) GetAlarm(ctx context.Context, id string) (*AlarmDetail, error) {
 	a, err := scanAlarm(s.PG.QueryRow(ctx, alarmSelect+` WHERE a.id=$1`, id))
 	if pgErrNotFound(err) {
@@ -171,15 +318,26 @@ func (s *Store) GetAlarm(ctx context.Context, id string) (*AlarmDetail, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &AlarmDetail{Alarm: *a}
-	rows, err := s.PG.Query(ctx, `SELECT action,COALESCE(operator,''),occurred_at,detail FROM rcs.alarm_event WHERE alarm_id=$1 ORDER BY occurred_at`, id)
+	d := &AlarmDetail{Alarm: *a, Logs: []AlarmLog{}, Notify: []AlarmNotify{}}
+	if a.RuleID != "" {
+		var r AlarmRule
+		err := s.PG.QueryRow(ctx, `SELECT id::text, code, name, metric, operator, COALESCE(threshold,0), duration_sec,
+			level, suppress_sec, escalate_sec, channels, is_enabled FROM rcs.alarm_rule WHERE id=$1`, a.RuleID).
+			Scan(&r.ID, &r.Code, &r.Name, &r.Metric, &r.Operator, &r.Threshold, &r.DurationSec, &r.Level,
+				&r.SuppressSec, &r.EscalateSec, &r.Channels, &r.IsEnabled)
+		if err == nil {
+			d.Rule = &r
+		}
+	}
+	rows, err := s.PG.Query(ctx, `SELECT id, action, operator, occurred_at, detail
+		FROM rcs.alarm_event WHERE alarm_id=$1 ORDER BY occurred_at DESC LIMIT 200`, id)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var l AlarmLog
 		var detail []byte
-		if err := rows.Scan(&l.Action, &l.Operator, &l.At, &detail); err != nil {
+		if err := rows.Scan(&l.ID, &l.Action, &l.Operator, &l.At, &detail); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -187,34 +345,30 @@ func (s *Store) GetAlarm(ctx context.Context, id string) (*AlarmDetail, error) {
 		d.Logs = append(d.Logs, l)
 	}
 	rows.Close()
-	rows, err = s.PG.Query(ctx, `SELECT c.name, c.type, r.state, r.attempts, COALESCE(r.last_error,''), r.sent_at
+	rows, err = s.PG.Query(ctx, `SELECT r.id, r.channel_id::text, c.name, r.state, r.attempts, r.last_error,
+		r.created_at, r.sent_at
 		FROM rcs.notify_record r JOIN rcs.notify_channel c ON c.id=r.channel_id
-		WHERE r.alarm_id=$1 ORDER BY r.created_at`, id)
+		WHERE r.alarm_id=$1 ORDER BY r.created_at DESC LIMIT 100`, id)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var n AlarmNotify
-		if err := rows.Scan(&n.Channel, &n.Type, &n.State, &n.Attempts, &n.LastError, &n.SentAt); err != nil {
+		if err := rows.Scan(&n.ID, &n.ChannelID, &n.ChannelName, &n.State, &n.Attempts, &n.LastError,
+			&n.CreatedAt, &n.SentAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		d.Notify = append(d.Notify, n)
 	}
 	rows.Close()
-	if d.Logs == nil {
-		d.Logs = []AlarmLog{}
-	}
-	if d.Notify == nil {
-		d.Notify = []AlarmNotify{}
-	}
-	return d, nil
+	return d, rows.Err()
 }
 
 func (s *Store) AckAlarm(ctx context.Context, id, actor, ip, ua string) (*Alarm, error) {
 	if err := s.Tx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE rcs.alarm SET status='acked', acked_by=$2, acked_at=now()
-			WHERE id=$1 AND status IN ('active','suppressed')`, id, actor)
+			WHERE id=$1 AND status='active'`, id, actor)
 		if err != nil {
 			return err
 		}
@@ -226,12 +380,18 @@ func (s *Store) AckAlarm(ctx context.Context, id, actor, ip, ua string) (*Alarm,
 				}
 				return err
 			}
-			return fmt.Errorf("%w: 告警当前状态为 %s", ErrConflict, status)
+			if status == "acked" {
+				return nil // 幂等：重复确认返回首次结果
+			}
+			return fmt.Errorf("%w: 告警当前状态为 %s，仅 active 可确认", ErrConflict, status)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator) VALUES ($1,'ack',$2)`, id, actor); err != nil {
 			return err
 		}
-		return InsertAudit(ctx, tx, actor, "alarm.ack", "alarm", id, nil, map[string]any{"status": "acked"}, "", ip, ua)
+		if err := InsertAudit(ctx, tx, actor, "alarm.ack", "alarm", id, nil, map[string]any{"status": "acked"}, "", ip, ua); err != nil {
+			return err
+		}
+		return insertAlarmOutbox(ctx, tx, "alarm.ack", id)
 	}); err != nil {
 		return nil, err
 	}
@@ -245,21 +405,28 @@ func (s *Store) AckAlarm(ctx context.Context, id, actor, ip, ua string) (*Alarm,
 func (s *Store) CloseAlarm(ctx context.Context, id, reason, actor, ip, ua string) (*Alarm, error) {
 	if err := s.Tx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE rcs.alarm SET status='closed', closed_by=$2, closed_at=now(), close_reason=$3
-			WHERE id=$1 AND status <> 'closed'`, id, actor, reason)
+			WHERE id=$1 AND status IN ('active','acked','suppressed')`, id, actor, reason)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
-			if _, err := tx.Exec(ctx, `SELECT 1`); err != nil {
+			var status string
+			if err := tx.QueryRow(ctx, `SELECT status FROM rcs.alarm WHERE id=$1`, id).Scan(&status); err != nil {
+				if pgErrNotFound(err) {
+					return ErrNotFound
+				}
 				return err
 			}
-			return fmt.Errorf("%w: 告警不存在或已关闭", ErrConflict)
+			return fmt.Errorf("%w: 告警当前状态为 %s，不允许关闭", ErrConflict, status)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail) VALUES ($1,'close',$2,$3)`,
 			id, actor, marshal(map[string]any{"reason": reason})); err != nil {
 			return err
 		}
-		return InsertAudit(ctx, tx, actor, "alarm.close", "alarm", id, nil, map[string]any{"status": "closed"}, reason, ip, ua)
+		if err := InsertAudit(ctx, tx, actor, "alarm.close", "alarm", id, nil, map[string]any{"status": "closed"}, reason, ip, ua); err != nil {
+			return err
+		}
+		return insertAlarmOutbox(ctx, tx, "alarm.close", id)
 	}); err != nil {
 		return nil, err
 	}
@@ -270,50 +437,137 @@ func (s *Store) CloseAlarm(ctx context.Context, id, reason, actor, ip, ua string
 	return &d.Alarm, nil
 }
 
-func (s *Store) SuppressAlarm(ctx context.Context, id string, seconds int, actor, ip, ua string) (*Alarm, error) {
+// SuppressAlarm 屏蔽告警：durationSec=0 时取 rule.suppressSec（默认 300），到期由 worker 恢复（裁定 C-02）。
+func (s *Store) SuppressAlarm(ctx context.Context, id string, durationSec int, reason, actor, ip, ua string) (*Alarm, error) {
 	if err := s.Tx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE rcs.alarm SET status='suppressed' WHERE id=$1 AND status <> 'closed'`, id); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail) VALUES ($1,'suppress',$2,$3)`,
-			id, actor, marshal(map[string]any{"seconds": seconds})); err != nil {
-			return err
-		}
-		return InsertAudit(ctx, tx, actor, "alarm.suppress", "alarm", id, nil, map[string]any{"seconds": seconds}, "", ip, ua)
-	}); err != nil {
-		return nil, err
-	}
-	d, err := s.GetAlarm(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return &d.Alarm, nil
-}
-
-func (s *Store) RetryNotify(ctx context.Context, id, channel, actor string) error {
-	return s.Tx(ctx, func(tx pgx.Tx) error {
-		var channelID string
-		if err := tx.QueryRow(ctx, `SELECT id::text FROM rcs.notify_channel WHERE name=$1`, channel).Scan(&channelID); err != nil {
+		var status string
+		var ruleSec int
+		if err := tx.QueryRow(ctx, `SELECT a.status, COALESCE(r.suppress_sec,300) FROM rcs.alarm a
+			LEFT JOIN rcs.alarm_rule r ON r.id=a.rule_id WHERE a.id=$1`, id).Scan(&status, &ruleSec); err != nil {
 			if pgErrNotFound(err) {
 				return ErrNotFound
 			}
 			return err
 		}
-		tag, err := tx.Exec(ctx, `UPDATE rcs.notify_record SET state='sent', attempts=attempts+1, sent_at=now(), last_error=NULL
-			WHERE alarm_id=$1 AND channel_id=$2`, id, channelID)
+		if status != "active" && status != "acked" {
+			return fmt.Errorf("%w: 告警当前状态为 %s，仅 active/acked 可屏蔽", ErrConflict, status)
+		}
+		if durationSec <= 0 {
+			durationSec = ruleSec
+			if durationSec <= 0 {
+				durationSec = 300
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE rcs.alarm SET status='suppressed', suppressed_until=now()+make_interval(secs=>$2)
+			WHERE id=$1`, id, durationSec); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail) VALUES ($1,'suppress',$2,$3)`,
+			id, actor, marshal(map[string]any{"durationSec": durationSec, "reason": reason})); err != nil {
+			return err
+		}
+		if err := InsertAudit(ctx, tx, actor, "alarm.suppress", "alarm", id, map[string]any{"status": status},
+			map[string]any{"status": "suppressed", "durationSec": durationSec}, reason, ip, ua); err != nil {
+			return err
+		}
+		return insertAlarmOutbox(ctx, tx, "alarm.suppress", id)
+	}); err != nil {
+		return nil, err
+	}
+	d, err := s.GetAlarm(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &d.Alarm, nil
+}
+
+// NotifyAlarm 通知重发：channelIDs 空 = 全部启用渠道；无可用渠道返回 ErrNoChannel（RCS-4001）。
+func (s *Store) NotifyAlarm(ctx context.Context, id string, channelIDs []string, reason, actor, ip, ua string) ([]string, error) {
+	var ids []string
+	err := s.Tx(ctx, func(tx pgx.Tx) error {
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status FROM rcs.alarm WHERE id=$1`, id).Scan(&status); err != nil {
+			if pgErrNotFound(err) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if status != "active" && status != "acked" && status != "suppressed" {
+			return fmt.Errorf("%w: 告警当前状态为 %s，不允许重发通知", ErrConflict, status)
+		}
+		var rows pgx.Rows
+		var err error
+		if len(channelIDs) == 0 {
+			rows, err = tx.Query(ctx, `SELECT id::text, name FROM rcs.notify_channel WHERE is_enabled ORDER BY name`)
+		} else {
+			rows, err = tx.Query(ctx, `SELECT id::text, name FROM rcs.notify_channel
+				WHERE is_enabled AND (id::text = ANY($1) OR name = ANY($1)) ORDER BY name`, channelIDs)
+		}
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
-			if _, err := tx.Exec(ctx, `INSERT INTO rcs.notify_record (alarm_id,channel_id,state,attempts,sent_at)
-				VALUES ($1,$2,'sent',1,now())`, id, channelID); err != nil {
+		type channel struct{ id, name string }
+		var channels []channel
+		for rows.Next() {
+			var c channel
+			if err := rows.Scan(&c.id, &c.name); err != nil {
+				rows.Close()
+				return err
+			}
+			channels = append(channels, c)
+		}
+		rows.Close()
+		if len(channels) == 0 {
+			return ErrNoChannel
+		}
+		for _, c := range channels {
+			var notifyID int64
+			if err := tx.QueryRow(ctx, `INSERT INTO rcs.notify_record (alarm_id,channel_id,state,attempts)
+				VALUES ($1,$2,'pending',0) RETURNING id`, id, c.id).Scan(&notifyID); err != nil {
+				return err
+			}
+			ids = append(ids, fmt.Sprintf("%d", notifyID))
+			if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail) VALUES ($1,'notify',$2,$3)`,
+				id, actor, marshal(map[string]any{"channelId": c.id, "channelName": c.name, "state": "pending", "reason": reason})); err != nil {
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail) VALUES ($1,'notify',$2,$3)`,
-			id, actor, marshal(map[string]any{"channel": channel, "manual": true}))
-		return err
+		return InsertAudit(ctx, tx, actor, "alarm.notify", "alarm", id, nil,
+			map[string]any{"channels": len(channels)}, reason, ip, ua)
 	})
+	if err != nil {
+		return nil, err
+	}
+	if ids == nil {
+		ids = []string{}
+	}
+	return ids, nil
+}
+
+// ExpireSuppressed 屏蔽到期恢复 active 并留痕（裁定 C-02，由 rcs-worker 周期调用）。
+func (s *Store) ExpireSuppressed(ctx context.Context) error {
+	_, err := s.PG.Exec(ctx, `WITH expired AS (
+			UPDATE rcs.alarm SET status='active', suppressed_until=NULL
+			WHERE status='suppressed' AND suppressed_until IS NOT NULL AND suppressed_until <= now()
+			RETURNING id
+		)
+		INSERT INTO rcs.alarm_event (alarm_id, action, operator, detail)
+		SELECT id, 'raise', 'system', '{"reason":"suppress_expired"}'::jsonb FROM expired`)
+	return err
+}
+
+func insertAlarmOutbox(ctx context.Context, tx pgx.Tx, typ, alarmID string) error {
+	var mapID, level, objectType, objectID, status, title string
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(map_id::text,''), level, object_type, object_id, status, title
+		FROM rcs.alarm WHERE id=$1`, alarmID).Scan(&mapID, &level, &objectType, &objectID, &status, &title); err != nil {
+		return err
+	}
+	eventID := "evt-" + fmt.Sprintf("%d", time.Now().UnixNano())
+	ev := map[string]any{"eventId": eventID, "type": typ, "version": 1,
+		"occurredAt": NowISO(), "mapId": mapID, "shardKey": mapID,
+		"payload": map[string]any{"alarmId": alarmID, "level": level, "objectType": objectType, "objectId": objectID,
+			"status": status, "title": title, "mapId": mapID}}
+	return InsertOutbox(ctx, tx, eventID, "ev:alarm", mapID, ev)
 }
 
 func (s *Store) ListAlarmRules(ctx context.Context) ([]AlarmRule, error) {
@@ -330,7 +584,6 @@ func (s *Store) ListAlarmRules(ctx context.Context) ([]AlarmRule, error) {
 			&r.SuppressSec, &r.EscalateSec, &r.Channels, &r.IsEnabled); err != nil {
 			return nil, err
 		}
-		r.Scope = "全部设备"
 		out = append(out, r)
 	}
 	if out == nil {
@@ -390,10 +643,11 @@ type RaiseAlarmInput struct {
 	Detail     string
 }
 
-// RaiseAlarm 规则触发：同规则同对象活跃告警合并计数（NET-005 抑制窗口由 worker 控制）。
+// RaiseAlarm 规则触发：同规则同对象活跃告警合并计数（NET-005）。
 func (s *Store) RaiseAlarm(ctx context.Context, in RaiseAlarmInput) (string, bool, error) {
 	var id string
 	created := false
+	detail := marshal(map[string]any{"message": in.Detail})
 	err := s.Tx(ctx, func(tx pgx.Tx) error {
 		var ruleID string
 		if in.RuleCode != "" {
@@ -403,7 +657,7 @@ func (s *Store) RaiseAlarm(ctx context.Context, in RaiseAlarmInput) (string, boo
 			AND ($3='' OR rule_id::text=$3) ORDER BY last_at DESC LIMIT 1`, in.ObjectType, in.ObjectID, ruleID).Scan(&id)
 		if err == nil {
 			_, err = tx.Exec(ctx, `UPDATE rcs.alarm SET count=count+1, last_at=now(), level=$2, title=$3, detail=$4 WHERE id=$1`,
-				id, in.Level, in.Title, marshal(in.Detail))
+				id, in.Level, in.Title, detail)
 			return err
 		}
 		if !pgErrNotFound(err) {
@@ -412,14 +666,13 @@ func (s *Store) RaiseAlarm(ctx context.Context, in RaiseAlarmInput) (string, boo
 		created = true
 		err = tx.QueryRow(ctx, `INSERT INTO rcs.alarm (rule_id,map_id,level,object_type,object_id,task_id,title,detail,status)
 			VALUES (NULLIF($1,'')::uuid,NULLIF($2,'')::uuid,$3,$4,$5,NULLIF($6,'')::uuid,$7,$8,'active') RETURNING id::text`,
-			ruleID, in.MapID, in.Level, in.ObjectType, in.ObjectID, in.TaskID, in.Title, marshal(in.Detail)).Scan(&id)
+			ruleID, in.MapID, in.Level, in.ObjectType, in.ObjectID, in.TaskID, in.Title, detail).Scan(&id)
 		if err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator) VALUES ($1,'raise','system')`, id); err != nil {
 			return err
 		}
-		// 通知记录（本地演示直接置 sent；生产由 worker 走 webhook）
 		chRows, err := tx.Query(ctx, `SELECT id FROM rcs.notify_channel WHERE is_enabled LIMIT 2`)
 		if err != nil {
 			return err
@@ -440,20 +693,7 @@ func (s *Store) RaiseAlarm(ctx context.Context, in RaiseAlarmInput) (string, boo
 				return err
 			}
 		}
-		ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d", time.Now().UnixNano()), "type": "alarm", "version": 1,
-			"occurredAt": NowISO(), "mapId": in.MapID, "shardKey": in.MapID,
-			"payload": map[string]any{"alarmId": id, "level": in.Level, "objectType": in.ObjectType, "objectId": in.ObjectID,
-				"status": "active", "title": in.Title, "mapId": in.MapID}}
-		return InsertOutbox(ctx, tx, ev["eventId"].(string), "ev:alarm", in.MapID, ev)
+		return insertAlarmOutbox(ctx, tx, "alarm.raise", id)
 	})
 	return id, created, err
 }
-
-// ExpireSuppressed 将超过抑制窗口的 suppressed 告警恢复 active（NET-005）。
-func (s *Store) ExpireSuppressed(ctx context.Context) error {
-	_, err := s.PG.Exec(ctx, `UPDATE rcs.alarm SET status='active'
-		WHERE status='suppressed' AND last_at < now() - interval '30 minutes'`)
-	return err
-}
-
-var _ = json.Marshal

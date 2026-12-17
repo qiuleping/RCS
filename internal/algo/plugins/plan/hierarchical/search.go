@@ -354,6 +354,10 @@ func (s *searcher) elevatorMoves(station string, floor int) []move {
 			if f == floor {
 				continue
 			}
+			// 裁定 G-31：插件枚举跨层候选时必须按 ServedFloors 过滤（两端楼层都在内）。
+			if len(opt.ServedFloors) > 0 && (!containsInt(opt.ServedFloors, floor) || !containsInt(opt.ServedFloors, f)) {
+				continue
+			}
 			target := c.Halls[f]
 			if target == "" {
 				target = c.Inside[f]

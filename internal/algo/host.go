@@ -10,9 +10,9 @@ import (
 
 // Host 插件宿主：超时、panic 隔离、输出校验、降级与决策留痕（algorithm-contracts 7.1）。
 type Host struct {
-	Registry  *Registry
-	ParamsFn  func(kind Kind) map[string]any
-	OnDegrade func(kind Kind, plugin, reason string, detail map[string]any)
+	Registry   *Registry
+	ParamsFn   func(kind Kind) map[string]any
+	OnDegrade  func(kind Kind, plugin, reason string, detail map[string]any)
 	OnDecision func(kind Kind, plugin, taskID, vehicleID string, output any, cost time.Duration, result string)
 }
 
@@ -74,10 +74,13 @@ func (h *Host) InvokeDispatch(ctx context.Context, plugin string, in *DispatchIn
 // InvokePlan 路径规划（硬超时 250ms）。
 func (h *Host) InvokePlan(ctx context.Context, plugin string, in *PlanInput) (*PlanOutput, error) {
 	in.Params = h.params(KindPathPlanner)
+	if in.Budget <= 0 || in.Budget > 250*time.Millisecond {
+		in.Budget = 250 * time.Millisecond
+	}
 	p := h.Registry.Get(KindPathPlanner, plugin)
 	if p != nil {
 		if pp, ok := p.(PathPlannerPlugin); ok {
-			out, err := callWithRecover(ctx, 250*time.Millisecond, p.Meta().Name, func(c context.Context) (*PlanOutput, error) {
+			out, err := callWithRecover(ctx, in.Budget, p.Meta().Name, func(c context.Context) (*PlanOutput, error) {
 				return pp.Plan(c, in)
 			})
 			if err == nil {

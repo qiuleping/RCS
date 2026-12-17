@@ -41,21 +41,28 @@ type APIError struct {
 	Code    string
 	Message string
 	Field   string
+	Detail  any
 }
 
 func (e *APIError) Error() string { return e.Code + ": " + e.Message }
+
+// WithDetail 附加契约要求的明细（如发布 affected、校验清单）。
+func (e *APIError) WithDetail(detail any) *APIError {
+	e.Detail = detail
+	return e
+}
 
 func Err(status int, code, message string) *APIError {
 	return &APIError{Status: status, Code: code, Message: message}
 }
 
-func BadRequest(message string) *APIError  { return Err(http.StatusBadRequest, "RCS-1001", message) }
+func BadRequest(message string) *APIError { return Err(http.StatusBadRequest, "RCS-1001", message) }
 func Unauthorized(message string) *APIError {
 	return Err(http.StatusUnauthorized, "RCS-2001", message)
 }
-func Forbidden(code, message string) *APIError  { return Err(http.StatusForbidden, code, message) }
-func NotFound(message string) *APIError         { return Err(http.StatusNotFound, "RCS-3001", message) }
-func Conflict(code, message string) *APIError   { return Err(http.StatusConflict, code, message) }
+func Forbidden(code, message string) *APIError { return Err(http.StatusForbidden, code, message) }
+func NotFound(message string) *APIError        { return Err(http.StatusNotFound, "RCS-3001", message) }
+func Conflict(code, message string) *APIError  { return Err(http.StatusConflict, code, message) }
 func Unprocessable(code, message string) *APIError {
 	return Err(http.StatusUnprocessableEntity, code, message)
 }
@@ -106,6 +113,9 @@ func Fail(w http.ResponseWriter, r *http.Request, err error) {
 	body := map[string]any{"code": apiErr.Code, "message": apiErr.Message, "traceId": TraceID(r.Context()), "data": nil}
 	if apiErr.Field != "" {
 		body["field"] = apiErr.Field
+	}
+	if apiErr.Detail != nil {
+		body["detail"] = apiErr.Detail
 	}
 	writeJSON(w, apiErr.Status, body)
 }

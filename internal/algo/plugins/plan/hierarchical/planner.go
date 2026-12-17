@@ -15,6 +15,7 @@ package hierarchical
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/qiuleping/RCS/internal/algo"
 )
@@ -68,6 +69,17 @@ func (p *Plugin) Plan(ctx context.Context, in *algo.PlanInput) (*algo.PlanOutput
 	}
 	if len(in.Waypoints) > maxWP {
 		return nil, fmt.Errorf("plan-hierarchical: 途经点 %d 个超过上限 %d", len(in.Waypoints), maxWP)
+	}
+	ctx, cancel := planContext(ctx, in)
+	defer cancel()
+
+	if sameStation(in) {
+		first := in.Waypoints[0].Station
+		return &algo.PlanOutput{
+			Segments: []algo.PlanSegment{{FloorID: first.FloorID, Stations: []string{first.StationID}, Edges: []string{}}},
+			Reasons:  []algo.DecisionReason{{Code: algo.PlanReasonSameStation, Message: "起点与终点相同，无需移动"}},
+			Meta:     map[string]any{"algorithm": "hierarchical_astar", "legs": 0, "expanded": 0, "mapVersion": in.Meta.MapVersion},
+		}, nil
 	}
 
 	w := weightsOf(in)
@@ -177,6 +189,13 @@ func (p *Plugin) Plan(ctx context.Context, in *algo.PlanInput) (*algo.PlanOutput
 				Detail:  map[string]any{"elevatorId": ch.ElevatorID, "candidates": n},
 			})
 		}
+	}
+	if len(reasons) == 0 {
+		reasons = append(reasons, algo.DecisionReason{
+			Code:    algo.PlanReasonRoadClassPreferred,
+			Message: "按当前长度/时间/道路等级代价权重选择路径",
+			Detail:  map[string]any{"mainM": 0, "branchM": round6(totalLen)},
+		})
 	}
 
 	return &algo.PlanOutput{
@@ -377,4 +396,33 @@ func appendReason(list []algo.DecisionReason, r algo.DecisionReason) []algo.Deci
 		return list
 	}
 	return append(list, r)
+}
+
+// sameStation 全部途经点按 (mapId, stationId, floorId) 相同时短路为单段零边（裁定 G-30）。
+func sameStation(in *algo.PlanInput) bool {
+	first := in.Waypoints[0].Station
+	for _, wp := range in.Waypoints[1:] {
+		if wp.Station.StationID != first.StationID || wp.Station.FloorID != first.FloorID ||
+			wp.Station.MapID != first.MapID {
+			return false
+		}
+	}
+	return true
+}
+
+// planContext 把 Budget 落为内部子超时：min(ctx deadline, Meta.Now+Budget)（裁定 G-32）。
+func planContext(ctx context.Context, in *algo.PlanInput) (context.Context, context.CancelFunc) {
+	budget := in.Budget
+	if budget <= 0 {
+		budget = 250 * time.Millisecond
+	}
+	base := in.Meta.Now
+	if base.IsZero() {
+		base = time.Now()
+	}
+	deadline := base.Add(budget)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	return context.WithDeadline(ctx, deadline)
 }

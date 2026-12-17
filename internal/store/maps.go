@@ -29,24 +29,43 @@ type MapSummary struct {
 }
 
 type VersionSummary struct {
-	VersionNo      *int      `json:"versionNo"`
-	PublishedBy    string    `json:"publishedBy"`
+	VersionNo      *int       `json:"versionNo"`
+	PublishedBy    string     `json:"publishedBy"`
 	PublishedAt    *time.Time `json:"publishedAt"`
-	ChangeSummary  string    `json:"changeSummary"`
-	Validation     any       `json:"validation"`
-	StationCount   int       `json:"stationCount"`
-	SnapshotSha256 string    `json:"snapshotSha256"`
-	Current        bool      `json:"current"`
-	Draft          bool      `json:"draft,omitempty"`
+	ChangeSummary  string     `json:"changeSummary"`
+	Validation     any        `json:"validation"`
+	StationCount   int        `json:"stationCount"`
+	SnapshotSha256 string     `json:"snapshotSha256"`
+	Current        bool       `json:"current"`
+	Draft          bool       `json:"draft,omitempty"`
+}
+
+type AffectedVehicle struct {
+	VehicleID string `json:"vehicleId"`
+	Code      string `json:"code"`
+	Reason    string `json:"reason"`
+}
+
+type AffectedTask struct {
+	TaskID    string `json:"taskId"`
+	ExtTaskID string `json:"extTaskId"`
+	Action    string `json:"action"` // replan / fail
+	Reason    string `json:"reason"`
+}
+
+type PublishAffected struct {
+	Vehicles []AffectedVehicle `json:"vehicles"`
+	Tasks    []AffectedTask    `json:"tasks"`
 }
 
 type PublishResult struct {
-	VersionNo        int            `json:"versionNo"`
-	DraftVersion     int64          `json:"draftVersion"`
-	PublishedAt      string         `json:"publishedAt"`
-	AffectedVehicles int            `json:"affectedVehicles"`
-	AffectedTasks    int            `json:"affectedTasks"`
-	Validation       map[string]int `json:"validation"`
+	VersionNo        int             `json:"versionNo"`
+	DraftVersion     int64           `json:"draftVersion"`
+	PublishedAt      string          `json:"publishedAt"`
+	AffectedVehicles int             `json:"affectedVehicles"`
+	AffectedTasks    int             `json:"affectedTasks"`
+	Affected         PublishAffected `json:"affected"`
+	Validation       map[string]int  `json:"validation"`
 }
 
 func (s *Store) ListMaps(ctx context.Context) ([]MapSummary, error) {
@@ -238,10 +257,12 @@ func loadGraph(ctx context.Context, q queryer, mapID string) (*space.Graph, int6
 	}
 	rows.Close()
 
-	rows, err = q.Query(ctx, `SELECT id::text,code,served_floors,capacity,COALESCE(current_floor,0),
-		COALESCE(door_state,'closed'),COALESCE(direction,'idle'),state,
-		CASE WHEN state IN ('offline','fault') THEN state ELSE 'online' END AS comm_state,timeout_config
-		FROM rcs.elevator WHERE map_id=$1 ORDER BY code`, mapID)
+	rows, err = q.Query(ctx, `SELECT e.id::text,e.code,e.served_floors,e.capacity,COALESCE(e.current_floor,0),
+		COALESCE(e.door_state,'closed'),COALESCE(e.direction,'idle'),e.state,
+		COALESCE(r.comm_state, CASE WHEN e.state IN ('offline','fault') THEN e.state ELSE 'online' END),e.timeout_config
+		FROM rcs.elevator e
+		LEFT JOIN rcs.resource r ON r.map_id=e.map_id AND r.type='elevator' AND r.code=e.code
+		WHERE e.map_id=$1 ORDER BY e.code`, mapID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -309,7 +330,7 @@ func (s *Store) SaveDraft(ctx context.Context, mapID string, expected int64, g *
 			return err
 		}
 		if current != expected {
-			return ErrConflict
+			return &VersionConflictError{Current: current}
 		}
 		for _, table := range []string{"map_edge", "map_location", "map_station", "map_area", "map_floor"} {
 			if _, err := tx.Exec(ctx, `DELETE FROM rcs.`+table+` WHERE map_id=$1`, mapID); err != nil {
@@ -435,10 +456,10 @@ func (s *Store) Publish(ctx context.Context, mapID, note string, force bool, act
 		}
 		validation := ValidateGraph(g)
 		if len(validation.Blocking) > 0 {
-			return fmt.Errorf("%w: 存在 %d 个阻断问题", ErrConflict, len(validation.Blocking))
+			return &PublishValidationError{Blocking: validation.Blocking, Warnings: validation.Warnings}
 		}
 		if len(validation.Warnings) > 0 && !force {
-			return fmt.Errorf("%w: 存在 %d 个警告，需确认后发布", ErrConflict, len(validation.Warnings))
+			return &PublishValidationError{Warnings: validation.Warnings}
 		}
 		var nextNo int
 		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(version_no),0)+1 FROM rcs.map_version WHERE map_id=$1`, mapID).Scan(&nextNo); err != nil {
@@ -464,9 +485,52 @@ func (s *Store) Publish(ctx context.Context, mapID, note string, force bool, act
 			mapID, versionID, stats.StationCount, stats.EdgeCount, stats.AreaCount, stats.LocationCount); err != nil {
 			return err
 		}
-		var affectedVehicles, affectedTasks int
-		_ = tx.QueryRow(ctx, `SELECT count(*) FROM rcs.vehicle WHERE map_id=$1 AND status IN ('work','transition')`, mapID).Scan(&affectedVehicles)
-		_ = tx.QueryRow(ctx, `SELECT count(*) FROM rcs.task WHERE map_id=$1 AND status IN ('dispatch','load','unload')`, mapID).Scan(&affectedTasks)
+		affected := PublishAffected{Vehicles: []AffectedVehicle{}, Tasks: []AffectedTask{}}
+		vrows, verr := tx.Query(ctx, `SELECT id::text, code FROM rcs.vehicle
+			WHERE map_id=$1 AND status IN ('work','transition') AND deleted_at IS NULL ORDER BY code`, mapID)
+		if verr != nil {
+			return verr
+		}
+		for vrows.Next() {
+			var v AffectedVehicle
+			if err := vrows.Scan(&v.VehicleID, &v.Code); err != nil {
+				vrows.Close()
+				return err
+			}
+			v.Reason = "地图发布后需重新规划或待命"
+			affected.Vehicles = append(affected.Vehicles, v)
+		}
+		vrows.Close()
+
+		stationSet := make(map[string]bool, len(g.Stations))
+		for _, st := range g.Stations {
+			stationSet[st.StationID] = true
+		}
+		trows, terr := tx.Query(ctx, `SELECT t.id::text, t.ext_task_id, COALESCE(t.current_station,''),
+			COALESCE((SELECT a.station_id FROM rcs.task_action a WHERE a.task_id=t.id ORDER BY a.seq DESC LIMIT 1),'')
+			FROM rcs.task t WHERE t.map_id=$1 AND t.status IN ('dispatch','load','unload') ORDER BY t.created_at`, mapID)
+		if terr != nil {
+			return terr
+		}
+		for trows.Next() {
+			var task AffectedTask
+			var current, last string
+			if err := trows.Scan(&task.TaskID, &task.ExtTaskID, &current, &last); err != nil {
+				trows.Close()
+				return err
+			}
+			if (current != "" && !stationSet[current]) || (last != "" && !stationSet[last]) {
+				task.Action = "fail"
+				task.Reason = "目标站点不存在"
+			} else {
+				task.Action = "replan"
+				task.Reason = "地图发布，需重新规划当前路径"
+			}
+			affected.Tasks = append(affected.Tasks, task)
+		}
+		trows.Close()
+
+		affectedVehicles, affectedTasks := len(affected.Vehicles), len(affected.Tasks)
 		now := time.Now()
 		if err := InsertAudit(ctx, tx, actor, "map.publish", "map", mapID, nil,
 			map[string]any{"versionNo": nextNo, "stationCount": stats.StationCount, "draftVersion": draftVersion}, note, ip, ua); err != nil {
@@ -480,7 +544,8 @@ func (s *Store) Publish(ctx context.Context, mapID, note string, force bool, act
 		if err := InsertOutbox(ctx, tx, payload["eventId"].(string), "ev:map", mapID, payload); err != nil {
 			return err
 		}
-		result = &PublishResult{VersionNo: nextNo, DraftVersion: draftVersion, PublishedAt: ISO(now), AffectedVehicles: affectedVehicles, AffectedTasks: affectedTasks,
+		result = &PublishResult{VersionNo: nextNo, DraftVersion: draftVersion, PublishedAt: ISO(now), AffectedVehicles: affectedVehicles,
+			AffectedTasks: affectedTasks, Affected: affected,
 			Validation: map[string]int{"blocking": len(validation.Blocking), "warnings": len(validation.Warnings)}}
 		return nil
 	})

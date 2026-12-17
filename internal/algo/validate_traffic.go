@@ -117,8 +117,8 @@ func ValidateTraffic(in *TrafficInput, out *TrafficOutput) error {
 		if !ValidLockType(d.Lock.Type) || !ValidLockMode(d.Lock.Mode) {
 			return invalid("TH-2", "拒绝锁 %s/%s 枚举越界", d.Lock.Type, d.Lock.Key)
 		}
-		if err := validReason(d.Reason); err != nil {
-			return err
+		if !validDenialReason(d.Reason) {
+			return invalid("5.3", "Denial.Reason %q 不在白名单", d.Reason)
 		}
 		if d.RetryAfterMs <= 0 {
 			return invalid("5.5", "车辆 %q 拒绝未给 RetryAfterMs", d.VehicleID)
@@ -187,6 +187,15 @@ func ValidateTraffic(in *TrafficInput, out *TrafficOutput) error {
 		}
 	}
 	return nil
+}
+
+// validDenialReason Denial.Reason 白名单（裁定 G-32/ALG-013）。
+func validDenialReason(s string) bool {
+	switch s {
+	case DenialResourceBusy, DenialPriorityLower, DenialDeadlockAvoid, DenialCapacityFull, DenialRetryAfter:
+		return true
+	}
+	return false
 }
 
 func lockTypeOf(out *TrafficOutput, key string) string {

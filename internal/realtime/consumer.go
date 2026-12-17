@@ -7,18 +7,26 @@ import (
 	"strings"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/qiuleping/RCS/internal/platform/rdb"
+	"github.com/redis/go-redis/v9"
 )
 
 // Consumer 把领域事件流（ev:vehicle / ev:task / ev:resource / ev:alarm / ev:map）
-// 聚合为前端事件流 rt:stream:{mapId}，并广播给 WS 客户端（architecture 7.6）。
+// 按契约 C-08 映射为 WS topic，写入 rt:stream:{map} 并广播（architecture 7.6）。
 type Consumer struct {
 	RDB    *redis.Client
 	Env    string
 	Hub    *Hub
 	Logger *slog.Logger
 	MaxLen int64
+}
+
+type domainEnvelope struct {
+	EventID    string         `json:"eventId"`
+	Type       string         `json:"type"`
+	MapID      string         `json:"mapId"`
+	OccurredAt string         `json:"occurredAt"`
+	Payload    map[string]any `json:"payload"`
 }
 
 func (c *Consumer) Run(ctx context.Context) {
@@ -49,7 +57,7 @@ func (c *Consumer) Run(ctx context.Context) {
 		for _, stream := range res {
 			for _, msg := range stream.Messages {
 				last[stream.Stream] = msg.ID
-				c.forward(ctx, stream.Stream, msg)
+				c.forward(ctx, msg)
 			}
 		}
 	}
@@ -84,32 +92,64 @@ func (c *Consumer) refreshKeys(ctx context.Context, last map[string]string) erro
 	return nil
 }
 
-func (c *Consumer) forward(ctx context.Context, stream string, msg redis.XMessage) {
+// topicFor 领域事件 type → WS topic（api-contract 6.3 映射表）。
+func topicFor(domainType string) []string {
+	switch domainType {
+	case "vehicle.telemetry":
+		return []string{"vehicle.position"}
+	case "vehicle.status":
+		return []string{"vehicle.status"}
+	case "vehicle.fault":
+		return []string{"vehicle.status", "alarm"}
+	case "order.ack", "vehicle.control":
+		return []string{"vehicle.command"}
+	case "task.created", "task.stage_changed", "task.terminal":
+		return []string{"task.status"}
+	case "resource.state", "resource.occupied":
+		return []string{"resource.state"}
+	case "elevator.phase", "elevator.state":
+		return []string{"elevator.state"}
+	case "map.published":
+		return []string{"map.published"}
+	case "area.state":
+		return []string{"area.state"}
+	case "alarm", "alarm.raise", "alarm.ack", "alarm.close", "alarm.suppress", "alarm.notify":
+		return []string{"alarm"}
+	}
+	return nil
+}
+
+func (c *Consumer) forward(ctx context.Context, msg redis.XMessage) {
 	raw, _ := msg.Values["event"].(string)
 	if raw == "" {
 		return
 	}
-	var env struct {
-		EventID    string         `json:"eventId"`
-		Type       string         `json:"type"`
-		MapID      string         `json:"mapId"`
-		OccurredAt string         `json:"occurredAt"`
-		Payload    map[string]any `json:"payload"`
-	}
+	var env domainEnvelope
 	if err := json.Unmarshal([]byte(raw), &env); err != nil {
 		return
 	}
 	if env.MapID == "" {
 		return
 	}
-	ev := Event{EventID: env.EventID, Type: env.Type, MapID: env.MapID, OccurredAt: env.OccurredAt, Payload: env.Payload}
-	if ev.OccurredAt == "" {
-		ev.OccurredAt = time.Now().Format("2006-01-02T15:04:05.000-07:00")
+	ts := env.OccurredAt
+	if ts == "" {
+		ts = time.Now().Format("2006-01-02T15:04:05.000-07:00")
 	}
-	if c.MaxLen > 0 {
-		_ = AppendRT(ctx, c.RDB, c.Env, ev, c.MaxLen)
+	topics := topicFor(env.Type)
+	for i, topic := range topics {
+		eventID := env.EventID
+		if i > 0 {
+			eventID = env.EventID + "-" + topic
+		}
+		ev := Event{EventID: eventID, Topic: topic, MapID: env.MapID, TS: ts, Data: env.Payload}
+		if ev.Data == nil {
+			ev.Data = map[string]any{}
+		}
+		if c.MaxLen > 0 {
+			_ = AppendRT(ctx, c.RDB, c.Env, ev, c.MaxLen)
+		}
+		c.Hub.Broadcast(ev)
 	}
-	c.Hub.Broadcast(ev)
 }
 
 func sleep(ctx context.Context, d time.Duration) {

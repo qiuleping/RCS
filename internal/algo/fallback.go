@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"time"
 )
 
 // 内置 fallback 与插件实现相互独立（algorithm-contracts 8）。
@@ -17,6 +16,23 @@ func defaultDispatch(in *DispatchInput) (*DispatchOutput, error) {
 	if v, ok := num(in.Params["minBattery"]); ok {
 		safe = int(v)
 	}
+	now := in.Meta.Now
+	targetArea := in.Task.FirstStation.AreaID
+	pressure := func(areaID string) float64 {
+		if areaID == "" {
+			return 0
+		}
+		for _, a := range in.Map.Areas {
+			if a.AreaID != areaID {
+				continue
+			}
+			if a.Capacity <= 0 {
+				return 0
+			}
+			return float64(a.Vehicles+1) / float64(a.Capacity)
+		}
+		return 0
+	}
 	scores := make([]CandidateScore, 0, len(in.Candidates))
 	for _, c := range in.Candidates {
 		eta := 60.0
@@ -25,26 +41,57 @@ func defaultDispatch(in *DispatchInput) (*DispatchOutput, error) {
 				eta = v
 			}
 		}
-		idle := time.Since(c.IdleSince).Seconds()
-		if idle < 0 {
-			idle = 0
+		idle := 0.0
+		if !now.IsZero() && !c.IdleSince.IsZero() {
+			idle = now.Sub(c.IdleSince).Seconds()
+			if idle < 0 {
+				idle = 0
+			}
 		}
-		score := -eta - 0.3*float64(c.QueueLen) + 0.2*float64(c.Battery-safe)/100 + 0.1*math.Min(idle, 300)/300
-		scores = append(scores, CandidateScore{VehicleID: c.VehicleID, Score: score, ETA: eta,
-			Breakdown: map[string]float64{"eta": -eta, "queue": float64(c.QueueLen), "battery": float64(c.Battery)}})
+		areaID := c.AreaID
+		if areaID == "" {
+			areaID = c.Position.AreaID
+		}
+		areaPressure := pressure(targetArea)
+		if areaID != "" && areaID != targetArea {
+			areaPressure += pressure(areaID)
+		}
+		breakdown := map[string]float64{
+			"eta":         -eta,
+			"queue":       -0.3 * float64(c.QueueLen),
+			"batteryMiss": 0.2 * float64(c.Battery-safe) / 100,
+			"idle":        0.1 * math.Min(idle, 300) / 300,
+			"areaBalance": -0.2 * areaPressure,
+		}
+		score := breakdown["eta"] + breakdown["queue"] + breakdown["batteryMiss"] + breakdown["idle"] + breakdown["areaBalance"]
+		scores = append(scores, CandidateScore{VehicleID: c.VehicleID, Score: score, ETA: eta, Breakdown: breakdown})
 	}
 	sort.SliceStable(scores, func(i, j int) bool { return scores[i].Score > scores[j].Score })
 	best := scores[0]
 	return &DispatchOutput{
 		VehicleID: best.VehicleID,
 		Ranked:    scores,
-		Reason:    fmt.Sprintf("默认最近可用车策略: ETA %.1fs、队列惩罚 %.1f、电量 %d%%", best.ETA, -best.Breakdown["queue"], int(best.Breakdown["battery"])),
+		Reason:    fmt.Sprintf("默认最近可用车策略: ETA %.1fs、队列惩罚 %.1f、电量 %d%%", best.ETA, -best.Breakdown["queue"], int(best.Breakdown["batteryMiss"]*500)),
 	}, nil
 }
 
 func defaultPlan(in *PlanInput) (*PlanOutput, error) {
 	if in.Graph == nil || len(in.Waypoints) < 2 {
 		return nil, fmt.Errorf("规划输入不完整")
+	}
+	first := in.Waypoints[0].Station
+	sameAll := true
+	for _, wp := range in.Waypoints[1:] {
+		if wp.Station.StationID != first.StationID || wp.Station.FloorID != first.FloorID || wp.Station.MapID != first.MapID {
+			sameAll = false
+			break
+		}
+	}
+	if sameAll {
+		return &PlanOutput{
+			Segments: []PlanSegment{{FloorID: first.FloorID, Stations: []string{first.StationID}, Edges: []string{}}},
+			Reasons:  []DecisionReason{{Code: PlanReasonSameStation, Message: "起点与终点相同，无需移动"}},
+		}, nil
 	}
 	w := in.Weights
 	if w.Length == 0 {
@@ -54,7 +101,7 @@ func defaultPlan(in *PlanInput) (*PlanOutput, error) {
 	if speed <= 0 {
 		speed = 1.5
 	}
-	out := &PlanOutput{Reasons: []DecisionReason{{Code: "fallback", Message: "使用内置最短路降级实现"}}}
+	out := &PlanOutput{Reasons: []DecisionReason{{Code: PlanReasonRoadClassPreferred, Message: "使用内置最短路降级实现"}}}
 	for i := 0; i+1 < len(in.Waypoints); i++ {
 		a := in.Waypoints[i].Station
 		b := in.Waypoints[i+1].Station

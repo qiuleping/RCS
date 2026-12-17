@@ -78,6 +78,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/tasks/{id}/manual-finish", s.handleManualFinish)
 
 	protected.HandleFunc("GET /api/v1/alarms", s.handleListAlarms)
+	protected.HandleFunc("GET /api/v1/alarms/export", s.handleExportAlarms)
 	protected.HandleFunc("GET /api/v1/alarms/{id}", s.handleGetAlarm)
 	protected.HandleFunc("POST /api/v1/alarms/{id}/ack", s.handleAckAlarm)
 	protected.HandleFunc("POST /api/v1/alarms/{id}/close", s.handleCloseAlarm)
@@ -97,6 +98,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/elevators/{id}/manual", s.handleManualElevator)
 
 	protected.HandleFunc("GET /api/v1/areas", s.handleListAreas)
+	protected.HandleFunc("GET /api/v1/areas/{id}/vehicles", s.handleAreaVehicles)
 	protected.HandleFunc("POST /api/v1/areas/{id}/state", s.handleAreaState)
 
 	protected.HandleFunc("GET /api/v1/realtime/ticket", s.handleTicket)
@@ -110,6 +112,9 @@ func (s *Server) Handler() http.Handler {
 		},
 		func(ctx context.Context, ticket string) (string, error) {
 			return realtime.ConsumeTicket(ctx, s.Store.RDB, s.Cfg.Env, ticket)
+		},
+		func(ctx context.Context, mapID, since string) ([]realtime.Event, error) {
+			return realtime.ReadSince(ctx, s.Store.RDB, s.Cfg.Env, mapID, since, 500)
 		}, s.Logger)
 	root.Handle("GET /ws/v1", ws)
 

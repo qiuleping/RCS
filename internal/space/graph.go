@@ -8,17 +8,18 @@ import (
 
 // Graph 是发布快照的只读内存表示（架构 7.2 / MAP-009 原子切换）。
 type Graph struct {
-	MapID     string     `json:"mapId"`
-	MapCode   string     `json:"mapCode"`
-	Version   int        `json:"version"`
-	DraftVersion int64   `json:"draftVersion,omitempty"`
-	Stats     *Stats     `json:"stats,omitempty"`
-	Floors    []Floor    `json:"floors"`
-	Areas     []Area     `json:"areas"`
-	Stations  []Station  `json:"stations"`
-	Edges     []Edge     `json:"edges"`
-	Locations []Location `json:"locations"`
-	Elevators []Elevator `json:"elevators"`
+	MapID        string     `json:"mapId"`
+	MapCode      string     `json:"mapCode"`
+	Version      int        `json:"version"`
+	DraftVersion int64      `json:"draftVersion,omitempty"`
+	UpdatedAt    string     `json:"updatedAt,omitempty"`
+	Stats        *Stats     `json:"stats,omitempty"`
+	Floors       []Floor    `json:"floors"`
+	Areas        []Area     `json:"areas"`
+	Stations     []Station  `json:"stations"`
+	Edges        []Edge     `json:"edges"`
+	Locations    []Location `json:"locations"`
+	Elevators    []Elevator `json:"elevators"`
 
 	stationIdx map[string]*Station
 	edgeIdx    map[string]*Edge
@@ -34,17 +35,17 @@ type Floor struct {
 }
 
 type Area struct {
-	AreaID      string      `json:"areaId"`
-	FloorID     int         `json:"floorId"`
-	Name        string      `json:"name"`
-	ParentAreaID string     `json:"parentAreaId"`
-	Boundary    [][]float64 `json:"boundary"`
-	Capacity    int         `json:"capacity"`
-	State       string      `json:"state"`
-	StateReason string      `json:"stateReason"`
-	StateChangedAt string    `json:"stateChangedAt"`
-	StateChangedBy string    `json:"stateChangedBy"`
-	AllowedVehicleTypes []string `json:"allowedVehicleTypes"`
+	AreaID              string      `json:"areaId"`
+	FloorID             int         `json:"floorId"`
+	Name                string      `json:"name"`
+	ParentAreaID        string      `json:"parentAreaId"`
+	Boundary            [][]float64 `json:"boundary"`
+	Capacity            int         `json:"capacity"`
+	State               string      `json:"state"`
+	StateReason         string      `json:"stateReason"`
+	StateChangedAt      string      `json:"stateChangedAt"`
+	StateChangedBy      string      `json:"stateChangedBy"`
+	AllowedVehicleTypes []string    `json:"allowedVehicleTypes"`
 }
 
 type Station struct {
@@ -75,43 +76,43 @@ type Edge struct {
 }
 
 type Location struct {
-	LocationID string  `json:"locationId"`
-	StationID  string  `json:"stationId"`
-	AreaID     string  `json:"areaId"`
-	FloorID    int     `json:"floorId"`
-	Status     string  `json:"status"`
-	LockReason string  `json:"lockReason"`
-	Version    int64   `json:"version"`
-	UpdatedAt  string  `json:"updatedAt"`
+	LocationID string `json:"locationId"`
+	StationID  string `json:"stationId"`
+	AreaID     string `json:"areaId"`
+	FloorID    int    `json:"floorId"`
+	Status     string `json:"status"`
+	LockReason string `json:"lockReason"`
+	Version    int64  `json:"version"`
+	UpdatedAt  string `json:"updatedAt"`
 }
 
 type Elevator struct {
-	ID             string         `json:"id"`
-	Code           string         `json:"code"`
-	ServedFloors   []int          `json:"servedFloors"`
-	Capacity       int            `json:"capacity"`
-	CurrentFloor   int            `json:"currentFloor"`
-	DoorState      string         `json:"doorState"`
-	Direction      string         `json:"direction"`
-	State          string         `json:"state"`
-	CommState      string         `json:"commState"`
-	Phase          string         `json:"phase"`
-	TimeoutConfig  map[string]int `json:"timeoutConfig"`
-	HallStation    string         `json:"hallStation"`
-	InsideStation  string         `json:"insideStation"`
+	ID             string            `json:"id"`
+	Code           string            `json:"code"`
+	ServedFloors   []int             `json:"servedFloors"`
+	Capacity       int               `json:"capacity"`
+	CurrentFloor   int               `json:"currentFloor"`
+	DoorState      string            `json:"doorState"`
+	Direction      string            `json:"direction"`
+	State          string            `json:"state"`
+	CommState      string            `json:"commState"`
+	Phase          string            `json:"phase"`
+	TimeoutConfig  map[string]int    `json:"timeoutConfig"`
+	HallStation    string            `json:"hallStation"`
+	InsideStation  string            `json:"insideStation"`
 	HallStations   map[string]string `json:"hallStations"`
 	InsideStations map[string]string `json:"insideStations"`
 }
 
 // Stats 供地图列表与发布结果使用。
 type Stats struct {
-	FloorCount      int `json:"floorCount"`
-	StationCount    int `json:"stationCount"`
-	EdgeCount       int `json:"edgeCount"`
-	AreaCount       int `json:"areaCount"`
-	LocationCount   int `json:"locationCount"`
-	MainLengthM     int `json:"mainLengthM"`
-	BranchLengthM   int `json:"branchLengthM"`
+	FloorCount       int `json:"floorCount"`
+	StationCount     int `json:"stationCount"`
+	EdgeCount        int `json:"edgeCount"`
+	AreaCount        int `json:"areaCount"`
+	LocationCount    int `json:"locationCount"`
+	MainLengthM      int `json:"mainLengthM"`
+	BranchLengthM    int `json:"branchLengthM"`
 	MainStationCount int `json:"mainStationCount"`
 }
 
