@@ -8,11 +8,11 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/qiuleping/RCS/internal/platform/config"
 	"github.com/qiuleping/RCS/internal/platform/metrics"
 	"github.com/qiuleping/RCS/internal/platform/rdb"
 	"github.com/qiuleping/RCS/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
 type Worker struct {
@@ -46,6 +46,16 @@ func (w *Worker) runOnce(ctx context.Context) {
 	w.dispatchCallbacks(ctx)
 	w.evaluateAlarms(ctx)
 	_ = w.Store.ExpireSuppressed(ctx)
+	if n, err := w.Store.CloseRecoveredOfflineAlarms(ctx); err != nil {
+		w.Logger.Warn("恢复在线告警关闭失败", "err", err)
+	} else if n > 0 {
+		w.Logger.Info("车辆恢复在线，已关闭离线告警", "alarms", n)
+	}
+	if n, err := w.Store.CompleteAreaClearing(ctx); err != nil {
+		w.Logger.Warn("区域清场完成处理失败", "err", err)
+	} else if n > 0 {
+		w.Logger.Info("区域清场完成，已转 locked", "areas", n)
+	}
 }
 
 func (w *Worker) publishOutbox(ctx context.Context) {

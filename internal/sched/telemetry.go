@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/qiuleping/RCS/internal/platform/rdb"
 	"github.com/qiuleping/RCS/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
 type envelope struct {
@@ -70,9 +70,20 @@ func (s *Scheduler) handleTelemetry(ctx context.Context, mapID, raw string) {
 			Status    string         `json:"status"`
 			Battery   int            `json:"battery"`
 			Position  store.Position `json:"position"`
+			X         float64        `json:"x"`
+			Y         float64        `json:"y"`
+			Yaw       float64        `json:"yaw"`
+			FloorID   int            `json:"floorId"`
+			AreaID    string         `json:"areaId"`
+			StationID string         `json:"stationId"`
 		}
 		if err := json.Unmarshal(mustJSON(env.Payload), &p); err != nil {
 			return
+		}
+		pos := p.Position
+		// 兼容拍平载荷（6.3）与旧嵌套载荷。
+		if p.StationID != "" || p.X != 0 || p.Y != 0 || p.FloorID != 0 {
+			pos = store.Position{X: p.X, Y: p.Y, Yaw: p.Yaw, FloorID: p.FloorID, AreaID: p.AreaID, StationID: p.StationID}
 		}
 		s.mu.Lock()
 		rt := s.maps[mapID]
@@ -82,8 +93,8 @@ func (s *Scheduler) handleTelemetry(ctx context.Context, mapID, raw string) {
 		}
 		if rv, ok := rt.Vehicles[p.VehicleID]; ok {
 			rv.LastSeen = time.Now()
-			if p.Position.X != 0 || p.Position.Y != 0 || p.Position.StationID != "" {
-				rv.Pos = p.Position
+			if pos.X != 0 || pos.Y != 0 || pos.StationID != "" {
+				rv.Pos = pos
 			}
 			if p.Battery > 0 {
 				rv.Battery = p.Battery
@@ -113,16 +124,9 @@ func (s *Scheduler) handleTelemetry(ctx context.Context, mapID, raw string) {
 		s.mu.Unlock()
 
 	case "vehicle.command":
-		commandID := strValue(env.Payload, "commandId")
 		vid := strValue(env.Payload, "vehicleId")
 		command := strValue(env.Payload, "command")
-		state := strValue(env.Payload, "state")
-		if state == "" {
-			state = "acked"
-		}
 		now := time.Now()
-		_, _ = s.Store.PG.Exec(ctx, `UPDATE rcs.vehicle_command SET state=$2, finished_at=$3,
-			error=NULLIF($4,'') WHERE id=$5`, vid, state, now, strValue(env.Payload, "error"), commandID)
 		var cancelTaskID string
 		var failList []*runtimeTask
 		s.mu.Lock()
@@ -130,13 +134,15 @@ func (s *Scheduler) handleTelemetry(ctx context.Context, mapID, raw string) {
 		if rt != nil {
 			if rv, ok := rt.Vehicles[vid]; ok {
 				switch command {
-				case "pause":
+				case "pause", "manual":
 					rv.Status = "manual"
 				case "resume", "go_home":
 					rv.Status = "work"
-				case "stop", "clear_fault":
+				case "stop", "clear_fault", "to_standby", "auto":
 					rv.Status = "idle"
 					rv.IdleSince = now
+				case "to_charge", "charge":
+					rv.Status = "charging"
 				case "cancel_task":
 					cancelTaskID = rv.TaskID
 				}

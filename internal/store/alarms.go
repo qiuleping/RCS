@@ -532,8 +532,11 @@ func (s *Store) NotifyAlarm(ctx context.Context, id string, channelIDs []string,
 				return err
 			}
 		}
-		return InsertAudit(ctx, tx, actor, "alarm.notify", "alarm", id, nil,
-			map[string]any{"channels": len(channels)}, reason, ip, ua)
+		if err := InsertAudit(ctx, tx, actor, "alarm.notify", "alarm", id, nil,
+			map[string]any{"channels": len(channels)}, reason, ip, ua); err != nil {
+			return err
+		}
+		return insertAlarmOutbox(ctx, tx, "alarm.notify", id)
 	})
 	if err != nil {
 		return nil, err
@@ -544,16 +547,125 @@ func (s *Store) NotifyAlarm(ctx context.Context, id string, channelIDs []string,
 	return ids, nil
 }
 
-// ExpireSuppressed 屏蔽到期恢复 active 并留痕（裁定 C-02，由 rcs-worker 周期调用）。
+// ExpireSuppressed 屏蔽到期处理：条件已消失则正常关闭，否则恢复 active 并留痕（裁定 C-02）。
 func (s *Store) ExpireSuppressed(ctx context.Context) error {
-	_, err := s.PG.Exec(ctx, `WITH expired AS (
-			UPDATE rcs.alarm SET status='active', suppressed_until=NULL
-			WHERE status='suppressed' AND suppressed_until IS NOT NULL AND suppressed_until <= now()
-			RETURNING id
-		)
-		INSERT INTO rcs.alarm_event (alarm_id, action, operator, detail)
-		SELECT id, 'raise', 'system', '{"reason":"suppress_expired"}'::jsonb FROM expired`)
-	return err
+	rows, err := s.PG.Query(ctx, `SELECT a.id::text, COALESCE(r.code,''), a.object_type, a.object_id
+		FROM rcs.alarm a LEFT JOIN rcs.alarm_rule r ON r.id=a.rule_id
+		WHERE a.status='suppressed' AND a.suppressed_until IS NOT NULL AND a.suppressed_until <= now()`)
+	if err != nil {
+		return err
+	}
+	type expired struct{ id, ruleCode, objectType, objectID string }
+	var list []expired
+	for rows.Next() {
+		var e expired
+		if err := rows.Scan(&e.id, &e.ruleCode, &e.objectType, &e.objectID); err != nil {
+			rows.Close()
+			return err
+		}
+		list = append(list, e)
+	}
+	rows.Close()
+	for _, e := range list {
+		err := s.Tx(ctx, func(tx pgx.Tx) error {
+			active, err := alarmConditionActive(ctx, tx, e.ruleCode, e.objectType, e.objectID)
+			if err != nil {
+				return err
+			}
+			if active {
+				if _, err := tx.Exec(ctx, `UPDATE rcs.alarm SET status='active', suppressed_until=NULL WHERE id=$1`, e.id); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail)
+					VALUES ($1,'raise','system','{"reason":"suppress_expired"}'::jsonb)`, e.id); err != nil {
+					return err
+				}
+				return insertAlarmOutbox(ctx, tx, "alarm.raise", e.id)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE rcs.alarm SET status='closed', suppressed_until=NULL,
+				closed_by='system', closed_at=now(), close_reason='屏蔽到期且条件已恢复' WHERE id=$1`, e.id); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail)
+				VALUES ($1,'close','system','{"reason":"suppress_expired_condition_cleared"}'::jsonb)`, e.id); err != nil {
+				return err
+			}
+			return insertAlarmOutbox(ctx, tx, "alarm.close", e.id)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// alarmConditionActive 判断告警对应条件是否仍然成立；未知规则按仍成立处理（保守恢复 active）。
+func alarmConditionActive(ctx context.Context, tx pgx.Tx, ruleCode, objectType, objectID string) (bool, error) {
+	var active bool
+	var sql string
+	switch ruleCode {
+	case "device_offline":
+		sql = `SELECT EXISTS (SELECT 1 FROM rcs.vehicle WHERE code=$1 AND status='offline' AND deleted_at IS NULL)`
+	case "battery_force":
+		sql = `SELECT EXISTS (SELECT 1 FROM rcs.vehicle WHERE code=$1 AND COALESCE(battery,0) < 20 AND deleted_at IS NULL)`
+	case "resource_occupied_long":
+		sql = `SELECT EXISTS (SELECT 1 FROM rcs.resource_occupancy o JOIN rcs.resource r ON r.id=o.resource_id
+			WHERE r.code=$1 AND o.released_at IS NULL AND o.started_at < now() - interval '10 minutes')`
+	case "task_failed":
+		sql = `SELECT EXISTS (SELECT 1 FROM rcs.task WHERE (id::text=$1 OR ext_task_id=$1) AND status='failed'
+			AND finished_at > now() - interval '5 minutes')`
+	default:
+		return true, nil
+	}
+	if err := tx.QueryRow(ctx, sql, objectID).Scan(&active); err != nil {
+		return false, err
+	}
+	return active, nil
+}
+
+// CloseRecoveredOfflineAlarms 车辆心跳恢复后自动关闭对应的设备离线告警（避免启动抖动留下长期 active 告警）。
+func (s *Store) CloseRecoveredOfflineAlarms(ctx context.Context) (int, error) {
+	rows, err := s.PG.Query(ctx, `SELECT a.id::text FROM rcs.alarm a
+		JOIN rcs.vehicle v ON v.code = a.object_id
+		JOIN rcs.alarm_rule r ON r.id = a.rule_id
+		WHERE r.code='device_offline' AND a.status IN ('active','acked')
+		  AND v.status <> 'offline' AND v.deleted_at IS NULL`)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	closed := 0
+	for _, id := range ids {
+		err := s.Tx(ctx, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, `UPDATE rcs.alarm SET status='closed', closed_by='system', closed_at=now(),
+				close_reason='车辆恢复在线' WHERE id=$1 AND status IN ('active','acked')`, id)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return nil
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail)
+				VALUES ($1,'close','system','{"reason":"vehicle_online"}'::jsonb)`, id); err != nil {
+				return err
+			}
+			return insertAlarmOutbox(ctx, tx, "alarm.close", id)
+		})
+		if err != nil {
+			return closed, err
+		}
+		closed++
+	}
+	return closed, nil
 }
 
 func insertAlarmOutbox(ctx context.Context, tx pgx.Tx, typ, alarmID string) error {

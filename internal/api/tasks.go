@@ -157,12 +157,20 @@ func (s *Server) handleExportTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := s.taskFilter(r)
-	f.Limit = 2000
 	f.Cursor = ""
-	items, _, _, _, err := s.Store.ListTasks(r.Context(), f)
-	if err != nil {
-		s.fail(w, r, err)
-		return
+	var items []store.TaskListItem
+	for len(items) < 2000 {
+		f.Limit = 200
+		page, _, hasMore, next, err := s.Store.ListTasks(r.Context(), f)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		items = append(items, page...)
+		if !hasMore || next == "" {
+			break
+		}
+		f.Cursor = next
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="rcs-tasks.csv"`)
@@ -170,7 +178,7 @@ func (s *Server) handleExportTasks(w http.ResponseWriter, r *http.Request) {
 	_ = cw.Write([]string{"taskId", "extTaskId", "clientId", "status", "priority", "vehicleId", "vehicleCode",
 		"mapId", "type", "currentStation", "createdAt", "dispatchedAt", "finishedAt"})
 	for _, t := range items {
-		_ = cw.Write([]string{t.ID, t.ExtTaskID, t.ClientID, t.Status, t.Priority, t.VehicleID, t.VehicleCode,
+		_ = cw.Write([]string{t.ID, t.ExtTaskID, t.ClientID, t.Status, t.Priority, deref(t.VehicleID), deref(t.VehicleCode),
 			t.MapID, t.Type, t.CurrentStation, t.CreatedAt.Format(time.RFC3339), fmtTimePtr(t.DispatchedAt), fmtTimePtr(t.FinishedAt)})
 	}
 	cw.Flush()

@@ -101,7 +101,7 @@ func topicFor(domainType string) []string {
 		return []string{"vehicle.status"}
 	case "vehicle.fault":
 		return []string{"vehicle.status", "alarm"}
-	case "order.ack", "vehicle.control":
+	case "order.ack", "vehicle.control", "vehicle.command":
 		return []string{"vehicle.command"}
 	case "task.created", "task.stage_changed", "task.terminal":
 		return []string{"task.status"}

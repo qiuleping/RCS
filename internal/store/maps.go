@@ -314,7 +314,8 @@ func phaseOf(state string) string {
 	case "fault":
 		return "call"
 	default:
-		return "call"
+		// idle 等非乘梯状态不属于七阶段，返回空值避免误报 call（D-14）。
+		return ""
 	}
 }
 

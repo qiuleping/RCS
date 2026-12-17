@@ -129,7 +129,8 @@ func (s *Store) ReleaseResource(ctx context.Context, id, reason, actor, ip, ua s
 		}
 		ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d", time.Now().UnixNano()), "type": "resource.state", "version": 1,
 			"occurredAt": NowISO(), "mapId": r.MapID, "shardKey": r.MapID,
-			"payload": map[string]any{"resourceId": id, "type": r.Type, "code": r.Code, "state": "idle"}}
+			"payload": map[string]any{"resourceId": id, "type": r.Type, "code": r.Code, "state": "idle",
+				"occupied": false, "holder": ""}}
 		return InsertOutbox(ctx, tx, ev["eventId"].(string), "ev:resource", r.MapID, ev)
 	}); err != nil {
 		return nil, err
@@ -260,6 +261,15 @@ func (s *Store) ManualElevator(ctx context.Context, id, action string, floor int
 		if err != nil {
 			return err
 		}
+		var evState, door, dir, comm string
+		var curFloor int
+		if err := tx.QueryRow(ctx, `SELECT e.state, COALESCE(e.current_floor,0), COALESCE(e.door_state,'closed'),
+			COALESCE(e.direction,'idle'),
+			COALESCE(r.comm_state, CASE WHEN e.state IN ('offline','fault') THEN e.state ELSE 'online' END)
+			FROM rcs.elevator e LEFT JOIN rcs.resource r ON r.map_id=e.map_id AND r.type='elevator' AND r.code=e.code
+			WHERE e.id=$1`, id).Scan(&evState, &curFloor, &door, &dir, &comm); err != nil {
+			return err
+		}
 		if err := InsertAudit(ctx, tx, actor, "elevator.manual", "elevator", id,
 			map[string]any{"state": before.State, "floor": before.CurrentFloor},
 			map[string]any{"action": action, "floor": floor}, reason, ip, ua); err != nil {
@@ -267,7 +277,9 @@ func (s *Store) ManualElevator(ctx context.Context, id, action string, floor int
 		}
 		ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d", time.Now().UnixNano()), "type": "elevator.phase", "version": 1,
 			"occurredAt": NowISO(), "mapId": before.MapID, "shardKey": before.MapID,
-			"payload": map[string]any{"elevatorId": id, "action": action, "floor": floor, "reason": reason}}
+			"payload": map[string]any{"elevatorId": id, "code": before.Code, "state": evState, "phase": phaseOf(evState),
+				"currentFloor": curFloor, "doorState": door, "direction": dir, "commState": comm,
+				"action": action, "floor": floor, "reason": reason}}
 		return InsertOutbox(ctx, tx, ev["eventId"].(string), "ev:resource", before.MapID, ev)
 	}); err != nil {
 		return nil, err
@@ -409,9 +421,15 @@ func (s *Store) SetAreaState(ctx context.Context, mapID, areaID, state, reason, 
 			map[string]any{"state": state, "reason": reason}, reason, ip, ua); err != nil {
 			return err
 		}
+		var vehiclesInArea int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM rcs.vehicle v WHERE v.map_id=$1
+			AND COALESCE(v.position->>'areaId','')=$2 AND v.deleted_at IS NULL`, mapID, areaID).Scan(&vehiclesInArea); err != nil {
+			return err
+		}
 		ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d", time.Now().UnixNano()), "type": "area.state", "version": 1,
 			"occurredAt": NowISO(), "mapId": mapID, "shardKey": mapID,
-			"payload": map[string]any{"mapId": mapID, "areaId": areaID, "state": state, "reason": reason, "by": actor}}
+			"payload": map[string]any{"mapId": mapID, "areaId": areaID, "state": state, "vehiclesInArea": vehiclesInArea,
+				"reason": reason, "by": actor}}
 		return InsertOutbox(ctx, tx, ev["eventId"].(string), "ev:resource", mapID, ev)
 	})
 	if err != nil {
@@ -428,6 +446,56 @@ func (s *Store) SetAreaState(ctx context.Context, mapID, areaID, state, reason, 
 		}
 	}
 	return nil, ErrNotFound
+}
+
+// CompleteAreaClearing 清场完成（区内已无车）自动转 locked（ARE-004 裁定 C-06 / D-08）。
+func (s *Store) CompleteAreaClearing(ctx context.Context) (int, error) {
+	rows, err := s.PG.Query(ctx, `SELECT a.map_id::text, a.area_id FROM rcs.map_area a
+		WHERE a.state='clearing' AND NOT EXISTS (
+			SELECT 1 FROM rcs.vehicle v WHERE v.map_id=a.map_id
+			  AND COALESCE(v.position->>'areaId','')=a.area_id AND v.deleted_at IS NULL)`)
+	if err != nil {
+		return 0, err
+	}
+	type areaKey struct{ mapID, areaID string }
+	var keys []areaKey
+	for rows.Next() {
+		var k areaKey
+		if err := rows.Scan(&k.mapID, &k.areaID); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		keys = append(keys, k)
+	}
+	rows.Close()
+	done := 0
+	for _, k := range keys {
+		err := s.Tx(ctx, func(tx pgx.Tx) error {
+			tag, err := tx.Exec(ctx, `UPDATE rcs.map_area SET state='locked', state_reason='清场完成自动转封锁',
+				state_changed_at=now(), state_changed_by='rcs-worker'
+				WHERE map_id=$1 AND area_id=$2 AND state='clearing'`, k.mapID, k.areaID)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return nil
+			}
+			if err := InsertAudit(ctx, tx, "rcs-worker", "area.state", "area", k.areaID,
+				map[string]any{"state": "clearing"}, map[string]any{"state": "locked"}, "清场完成自动转封锁", "", ""); err != nil {
+				return err
+			}
+			ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d", time.Now().UnixNano()), "type": "area.state", "version": 1,
+				"occurredAt": NowISO(), "mapId": k.mapID, "shardKey": k.mapID,
+				"payload": map[string]any{"mapId": k.mapID, "areaId": k.areaID, "state": "locked", "vehiclesInArea": 0,
+					"reason": "清场完成自动转封锁", "by": "rcs-worker"}}
+			return InsertOutbox(ctx, tx, ev["eventId"].(string), "ev:resource", k.mapID, ev)
+		})
+		if err != nil {
+			return done, err
+		}
+		done++
+	}
+	return done, nil
 }
 
 func (s *Store) AreaStateMap(ctx context.Context, mapID string) (map[string]string, error) {

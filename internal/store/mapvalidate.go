@@ -62,6 +62,12 @@ func ValidateGraph(g *space.Graph) ValidationResult {
 		if _, ok := adjDir[e.FromStation]; ok {
 			adjDir[e.FromStation] = append(adjDir[e.FromStation], e.ToStation)
 		}
+		// 双向边同时建立反向邻接，否则可达性校验（E02/E08）会把合法双向图误判为阻断。
+		if e.Direction == "bidirectional" {
+			if _, ok := adjDir[e.ToStation]; ok {
+				adjDir[e.ToStation] = append(adjDir[e.ToStation], e.FromStation)
+			}
+		}
 	}
 
 	blocking := func(code, targetType, targetID string, floor int, format string, args ...any) {
@@ -264,6 +270,24 @@ func ValidateGraph(g *space.Graph) ValidationResult {
 			if mainDegree(g.Edges, id) == 1 {
 				warning("MAP-W07", "station", id, floorOfStation(byID, id), "主干道断头：站点仅一条主干线连接")
 			}
+		}
+	}
+
+	// MAP-W08 未使用站点：无库位绑定、非功能站点且为路径末端（静态近似“无任务/无路径经过”）
+	locStations := make(map[string]bool, len(g.Locations))
+	for _, l := range g.Locations {
+		locStations[l.StationID] = true
+	}
+	for _, s := range g.Stations {
+		if locStations[s.StationID] {
+			continue
+		}
+		switch s.Type {
+		case "elevator_hall", "elevator_inside", "charger", "handover", "standby", "buffer", "safe_park":
+			continue
+		}
+		if deg[s.StationID] <= 1 {
+			warning("MAP-W08", "station", s.StationID, s.FloorID, "未使用站点：无库位绑定且为路径末端")
 		}
 	}
 

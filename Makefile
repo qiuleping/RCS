@@ -19,7 +19,16 @@ help:
 	@echo "make web-install 安装前端依赖"
 	@echo "make web-dev     启动前端开发服务器"
 	@echo "make web-build   构建前端"
-	@echo "make check       go build + go vet + go test + 前端构建"
+	@echo "make check       go build + go vet + go test + 契约文档门禁 + 前端构建"
+
+.PHONY: docs-check
+docs-check:
+	@sum=$$(md5sum docs/algorithm-contracts.md | awk '{print $$1}'); \
+	if [ "$$sum" != "93cf6240c5243480233c6d9cf4ecd1ed" ]; then \
+		echo "docs/algorithm-contracts.md 必须与共享 v1.5 保持一致（期望 MD5 93cf6240c5243480233c6d9cf4ecd1ed，实际 $$sum）"; \
+		exit 1; \
+	fi; \
+	echo "docs/algorithm-contracts.md MD5 校验通过"
 
 .PHONY: deps
 deps:
@@ -76,4 +85,5 @@ check:
 	$(GO) build ./...
 	$(GO) vet ./...
 	$(GO) test ./...
+	$(MAKE) docs-check
 	cd web && $(NPM) run build

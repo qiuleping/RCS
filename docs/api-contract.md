@@ -3,8 +3,9 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档编号 | RCS-API-001 |
-| 版本 | v1.0（方案稿，待评审确认） |
+| 版本 | v1.1（原型对齐裁定后修订；v1.0 为初版） |
 | 日期 | 2026-12-17 |
+| 对齐裁定 | 原型对齐报告 RCS-PROTO-ALIGN-001 契约侧 C-01～C-13 逐项裁定见附录 A；对前端/后端/算法的影响见附录 B |
 | 上游依据 | RCS-SRS-001 v1.0、RCS-SCOPE-001（116 条）、对接协议 V2.13 |
 | 配套文档 | [系统架构](architecture.md) ｜ [数据模型](data-model.md) ｜ [算法契约](algorithm-contracts.md) ｜ [需求落位](traceability.md) |
 | 效力 | 本文件与 `contracts/` 下的 OpenAPI/Proto/Event Schema 共同构成接口唯一事实源；二者冲突时以本文件为准并回改契约文件 |
@@ -86,9 +87,19 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| code | `OK` 或 `RCS-<域>-<4位>`（见 6.2） |
+| code | `OK` 或 `RCS-<域>-<4位>`（见 7.2） |
 | traceId | 链路追踪 ID，前端报错时展示 |
-| page | 仅分页接口返回；`total` 在 keyset 分页下为"约数"（`totalExact=false`） |
+| page | 仅分页接口返回，**位于信封顶层**（不在 `data` 内）；`total` 在 keyset 分页下为"约数"（`totalExact=false`） |
+
+**列表接口数据形态（裁定 C-01）**：分页列表的 `data` **直接是数组**，分页信息在顶层 `page`；单对象接口 `data` 为对象。即：
+
+```json
+{ "code": "OK", "message": "", "traceId": "...",
+  "data": [ { "id": "..." } ],
+  "page": { "total": 1280, "totalExact": false, "nextCursor": "eyJ0IjoxNz...", "hasMore": true } }
+```
+
+禁止出现 `data.items`、`data.list`、`data.rows` 等嵌套形态；首版 4.2.1 示例中的嵌套写法已按本条纠正（实现 `httpx.go:95-97` 与之一致）。
 
 ### 2.3 HTTP 约定
 
@@ -346,9 +357,9 @@
 | | GET `/maps/{id}/export` / POST `/maps/{id}/import` | 导入导出 | MAP-007 |
 | | GET/POST `/maps/{id}/point-mappings` | 点位映射查询/维护/批量导入 | MAP-008、EXT-015 |
 | | GET `/maps/{id}/stats` | 主干/分支里程与站点数 | MAP-005 |
-| 区域 | GET `/areas`、PATCH `/areas/{id}` | 区域列表/容量与边界 | ARE-001/002 |
-| | POST `/areas/{id}/state` | 封锁/清场/恢复（二次确认 + 审计） | ARE-004 |
-| | GET `/areas/{id}/vehicles` | 区内车辆与清场进度 | ARE-004 |
+| 区域 | GET `/areas?mapId=`、PATCH `/areas/{id}` | 区域列表/容量与边界（`mapId` 必填） | ARE-001/002 |
+| | POST `/areas/{id}/state` | 封锁/清场/恢复；body 必填 `mapId`（二次确认 + 审计） | ARE-004 |
+| | GET `/areas/{id}/vehicles?mapId=` | 区内车辆与清场进度 | ARE-004 |
 | 场景 | GET/POST/PATCH `/scenes` | 场景配置与隔离 | SCN-001 |
 | 车辆 | GET `/vehicles` | 列表（状态/电量/地图/区域/在线） | UI-004 |
 | | GET `/vehicles/{id}` | 详情（含能力、令牌、版本） | VEH-001、VEH-009 |
@@ -369,8 +380,10 @@
 | 电梯 | GET `/elevators`、GET `/elevators/{id}` | 电梯状态/服务楼层/门状态/方向 | FLR-001、FLR-006 |
 | | POST `/elevators/{id}/manual` | 手动呼梯/放行/确认楼层（审计） | FLR-007 |
 | | GET `/elevators/{id}/trips` | 进行中与历史乘梯流程（七阶段时间戳） | FLR-002 |
-| 告警 | GET `/alarms`、GET `/alarms/{id}` | 告警列表/详情（含通知记录） | NET-003/004/005 |
-| | POST `/alarms/{id}/ack` / `/close` | 确认/关闭（留痕） | UI-007 |
+| 告警 | GET `/alarms`、GET `/alarms/{id}` | 告警列表 / 详情（含规则、事件日志、通知记录） | NET-003/004/005 |
+| | POST `/alarms/{id}/ack` / `/close` / `/suppress` | 确认/关闭/屏蔽（留痕） | UI-007、NET-005 |
+| | POST `/alarms/{id}/notify` | 通知重发（指定或全部渠道） | NET-004 |
+| | GET `/alarms/export` | 导出筛选结果（CSV、脱敏、上限 5 万行） | UI-007 判据 3 |
 | | GET/POST/PATCH `/alarm-rules` | 规则与分级配置 | NET-003 |
 | 配置 | GET/PUT `/config` | 参数读写（校验 + 审计 + ≤30s 生效） | SYS-006、UI-009 |
 | | GET `/config/changes` | 变更历史（人/前后值/生效时间） | SYS-006 |
@@ -399,26 +412,36 @@
 | status | Enum[] | 8 状态多选 |
 | priority | Enum[] | 4 档 |
 | mapId / sceneId / areaId | String | 维度筛选（areaId 受 ACL 限制） |
-| vehicleId / clientId | String | — |
+| vehicleId / clientId | String | `vehicleId` 支持**车辆 UUID 或现场编码**（先 UUID 精确匹配，未命中再按编码精确匹配，裁定 C-07）；`clientId` 为外部系统标识 |
 | keyword | String | `Id`/外部任务 ID/载具号 |
 | from / to | DateTime | 创建时间范围（**必填**，默认近 7 天，防止全表扫描） |
 | cursor / limit | String / Int | keyset 分页，`limit` 默认 50、最大 200 |
 | sort | String | 默认 `createdAt desc` |
 
-响应（`data`）：
+响应（`data` 为数组 + 顶层 `page`，裁定 C-01）：
 
 ```json
 {
-  "items": [{
+  "code": "OK",
+  "message": "",
+  "traceId": "01HG7...",
+  "data": [{
     "id": "018f...", "extTaskId": "WMS-T-20261217-0001", "clientId": "WMS-SH-01",
-    "status": "load", "priority": "normal", "vehicleId": "AGV-007", "vehicleCode": "AGV-007",
+    "status": "load", "priority": "normal", "vehicleId": "018f-7c1e-vehicle", "vehicleCode": "AGV-007",
     "mapId": "m1", "sceneId": "s1", "currentStation": "WH2F-001-01", "currentLayer": 2,
-    "waitReason": null, "createdAt": "2026-12-17T10:24:08.345+08:00",
+    "waitReason": null, "failReason": null, "createdAt": "2026-12-17T10:24:08.345+08:00",
     "dispatchedAt": "2026-12-17T10:24:09.010+08:00", "finishedAt": null, "version": 6
   }],
   "page": { "total": 1280, "totalExact": false, "nextCursor": "eyJ0IjoxNz...", "hasMore": true }
 }
 ```
+
+| 字段 | 说明 |
+| --- | --- |
+| `vehicleId` | 车辆内部 UUID；未分派时为 `null` |
+| `vehicleCode` | 现场编码（如 `AGV-007`），列表与详情都返回；筛选参数 `vehicleId` 二选一均可（C-07） |
+| `waitReason` | 仅 `status=wait` 时有值（排队原因） |
+| `failReason` | 仅 `status=failed` 时有值；其他状态为 `null`（C-01 补齐） |
 
 性能：10 万条规模筛选响应 ≤2s（UI-003 判据 1）；实现靠 `(created_at desc, id)` 与 `(status, priority, created_at)` 索引 + 时间范围强制。
 
@@ -449,13 +472,57 @@
 #### 4.2.3 地图发布 `POST /api/v1/maps/{id}/publish`
 
 请求：`{ "versionNote": "调整 2F 主干道", "force": false }`（`force` 仅对警告有效，阻断级不可强制）。
-响应：`{ "versionNo": 7, "publishedAt": "...", "affectedVehicles": 12, "affectedTasks": 3, "validation": {"blocking": 0, "warnings": 2} }`。
+
+响应（裁定 C-04：保留原计数字段，新增 `affected` 明细）：
+
+```json
+{
+  "versionNo": 7,
+  "publishedAt": "2026-12-17T11:20:03.120+08:00",
+  "validation": { "blocking": 0, "warnings": 2 },
+  "affectedVehicles": 12,
+  "affectedTasks": 3,
+  "affected": {
+    "vehicles": [
+      { "vehicleId": "018f-...", "code": "AGV-007", "reason": "当前站点所在边被删除" }
+    ],
+    "tasks": [
+      { "taskId": "018f-...", "extTaskId": "WMS-T-0001", "action": "fail", "reason": "目标站点不存在" }
+    ]
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `affectedVehicles` / `affectedTasks` | 数量，兼容旧前端；与 `affected.vehicles/tasks` 的 `length` 一致 |
+| `affected.vehicles[].reason` | 受影响原因（站点/边被删、车型限行变化等） |
+| `affected.tasks[].action` | `replan`（可重规划）/ `fail`（引用被删站点） |
+
 副作用：生成不可变快照 → 通知调度核心热切换 → ≤3s 内受影响车辆待命/重规划（MAP-009 判据 1）→ 写审计。
-失败：存在阻断问题时 HTTP 409 + `RCS-3003` + 定位清单。
+
+失败：
+- 存在**阻断**问题：HTTP 409 + `RCS-3003`，`detail.blocking[]` 为校验清单（结构见 4.2.10）。
+- **仅警告**且 `force=false`：HTTP 409 + `RCS-3005`，`detail.warnings[]`；前端应提示"存在 N 条警告，确认后以 `force=true` 重新提交"。
+- `force=true` 时忽略警告继续发布，但警告仍写入 `map_version.validation` 与审计。
 
 #### 4.2.4 区域封锁 `POST /api/v1/areas/{id}/state`
 
-请求：`{ "state": "locking", "reason": "消防演练", "confirm": true }`；`state` ∈ `normal`/`locking`/`locked`/`clearing`/`disabled`。
+> 裁定 C-06：`area_id` 仅在 `map_id` 内唯一（data-model `map_area` 主键为 `(map_id, area_id)`），因此 body **必填 `mapId`**；`GET /areas`、`GET /areas/{id}/vehicles` 同样要求 `mapId` 查询参数。
+
+请求：
+
+```json
+{ "mapId": "m1", "state": "locking", "reason": "消防演练", "confirm": true }
+```
+
+| 字段 | 必填 | 取值/校验 |
+| --- | --- | --- |
+| mapId | 是 | 必须是 `areaId` 所属地图，不匹配返回 `RCS-3001` |
+| state | 是 | `normal`/`locking`/`locked`/`clearing`/`disabled` |
+| reason | 是 | 1..200 字，写审计 |
+| confirm | 是 | 必须为 `true`；缺失或 false → `RCS-1001`（危险操作服务端二次确认，I-06 修复依据） |
+
 响应：`{ "state": "locking", "vehiclesInArea": 5, "clearingProgress": 0 }`；≤3s 生效（ARE-004 判据 1），清场完成后自动转 `locked`。
 
 #### 4.2.5 车辆控制 `POST /api/v1/vehicles/{id}/control`
@@ -469,6 +536,216 @@
 请求：`{ "scope": "scene:s1", "items": [{ "key": "charge.forceThreshold", "value": 20 }] }`
 响应：`{ "applied": 1, "effectiveAt": "2026-12-17T11:00:12+08:00" }`（≤30s 生效，SYS-006）。
 非法：HTTP 422 + `RCS-7001` + `field` 定位；写 `config_change_log`（人/前后值/生效时间）。
+
+#### 4.2.7 告警详情 `GET /api/v1/alarms/{id}`
+
+裁定 C-03。响应 `data` 由四段组成：`summary`（同列表项字段）、`rule`、`logs[]`（来自 `alarm_event`）、`notify[]`（来自 `notify_record` + `notify_channel`）。
+
+```json
+{
+  "id": "018f-alarm-1",
+  "level": "error",
+  "status": "active",
+  "objectType": "vehicle",
+  "objectId": "AGV-007",
+  "taskId": null,
+  "title": "车辆离线",
+  "detail": { "lastHeartbeatAt": "2026-12-17T10:20:01+08:00" },
+  "firstAt": "2026-12-17T10:20:06+08:00",
+  "lastAt": "2026-12-17T10:24:06+08:00",
+  "count": 3,
+  "ackedBy": null, "ackedAt": null,
+  "closedBy": null, "closedAt": null, "closeReason": null,
+  "suppressedUntil": null,
+  "rule": {
+    "id": "018f-rule-1", "code": "VEH_OFFLINE", "name": "车辆离线",
+    "metric": "device_offline", "operator": "eq", "threshold": 1,
+    "durationSec": 5, "level": "error", "suppressSec": 300,
+    "escalateSec": 600, "channels": ["webhook-ops"], "isEnabled": true
+  },
+  "logs": [
+    { "id": 10231, "action": "raise", "operator": null,
+      "at": "2026-12-17T10:20:06+08:00", "detail": { "lastHeartbeatAt": "2026-12-17T10:20:01+08:00" } },
+    { "id": 10255, "action": "notify", "operator": "system",
+      "at": "2026-12-17T10:20:07+08:00", "detail": { "channelId": "webhook-ops", "state": "sent" } }
+  ],
+  "notify": [
+    { "id": 8801, "channelId": "webhook-ops", "channelName": "运维Webhook",
+      "state": "sent", "attempts": 1, "lastError": null,
+      "createdAt": "2026-12-17T10:20:06+08:00", "sentAt": "2026-12-17T10:20:07+08:00" }
+  ]
+}
+```
+
+| 段 | 映射 | 排序 |
+| --- | --- | --- |
+| 顶层 | `alarm` | — |
+| `rule` | `alarm_rule`（按 `rule_id`） | — |
+| `logs[]` | `alarm_event`（action ∈ raise/suppress/ack/close/escalate/notify） | `at` 倒序，最多 200 条 |
+| `notify[]` | `notify_record` join `notify_channel.name` | `createdAt` 倒序，最多 100 条 |
+
+#### 4.2.8 告警操作：确认/关闭/屏蔽/重发/导出
+
+裁定 C-02、C-13。
+
+| 接口 | 请求 body | 允许的前置状态 | 响应 `data` |
+| --- | --- | --- | --- |
+| POST `/alarms/{id}/ack` | `{ "reason": "已到场处理" }`（可选） | `active` | `{id, status:"acked", ackedBy, ackedAt}` |
+| POST `/alarms/{id}/close` | `{ "reason": "已恢复" }`（**必填**） | `active`/`acked`/`suppressed` | `{id, status:"closed", closedBy, closedAt, closeReason}` |
+| POST `/alarms/{id}/suppress` | `{ "durationSec": 600, "reason": "计划维护", "confirm": true }` | `active`/`acked` | `{id, status:"suppressed", suppressedUntil}` |
+| POST `/alarms/{id}/notify` | `{ "channelIds": ["webhook-ops"], "reason": "人工补发" }`（`channelIds` 省略 = 全部启用渠道） | `active`/`acked`/`suppressed` | `{notifyIds: ["8801"], state:"pending"}` |
+
+| 规则 | 内容 |
+| --- | --- |
+| 幂等 | 重复 `ack` 同一告警返回首次结果（`RCS-3002` 仅当已 `closed`） |
+| 屏蔽时长 | `durationSec` 60–86400，缺省取 `rule.suppressSec`（默认 300）；到期由 `rcs-worker` 恢复 `active`，条件已消失则按规则正常关闭 |
+| 通知重发 | 仅对启用渠道；无可用渠道 → `RCS-4001`；重发写 `notify_record` 与 `alarm_event(action=notify)` |
+| 留痕 | 四个动作均写 `alarm_event` + `audit_log`；`close` 必须带原因（NET-005） |
+| 越权 | 与非授权区域相关的告警 → `RCS-2003` |
+
+**告警导出 `GET /api/v1/alarms/export`**（裁定 C-13）
+
+| 项 | 约定 |
+| --- | --- |
+| 查询参数 | 与 `GET /alarms` 相同（`level/status/objectType/objectId/keyword`），另加必填 `from`/`to` |
+| 时间范围 | 最大 90 天；超出 → HTTP 422 + `RCS-4002` |
+| 上限 | 最多 50000 行；超出 → `RCS-4002`（提示缩小范围） |
+| 响应 | `Content-Type: text/csv; charset=utf-8`，UTF-8 BOM，`Content-Disposition: attachment; filename="alarms-{from}-{to}.csv"` |
+| 列 | `alarmId, level, status, objectType, objectId, title, firstAt, lastAt, count, ackedBy, ackedAt, closedBy, closedAt, closeReason` |
+| 脱敏 | 不含 `detail` 原始报文；操作人仅显示用户名（NFR-019） |
+| 实现 | 服务端游标扫描 + 流式写出，内存占用与行数无关 |
+
+#### 4.2.9 电梯人工介入 `POST /api/v1/elevators/{id}/manual`
+
+裁定 C-05。
+
+```json
+{ "action": "call", "floor": 2, "reason": "现场调试", "confirm": true }
+```
+
+| 字段 | 必填 | 取值/校验 |
+| --- | --- | --- |
+| action | 是 | `call`（呼梯到指定层）/ `confirm_floor`（人工确认当前楼层）/ `release`（放行/释放梯控占用） |
+| floor | 条件 | `call`/`confirm_floor` 必填，必须在 `servedFloors` 内；`release` 忽略 |
+| reason | 是 | 1..200 字，写审计 |
+| confirm | 是 | 必须为 `true`，否则 `RCS-1001` |
+
+响应：
+
+```json
+{ "elevatorId": "EL-1", "action": "call", "accepted": true,
+  "phase": "call", "state": "running", "timeoutMs": 60000 }
+```
+
+| 场景 | 返回 |
+| --- | --- |
+| 电梯 `offline`/`disabled`/`fault` | `RCS-3002` + 当前状态 |
+| 楼层不在 `servedFloors` | `RCS-4001` |
+| 梯控无响应/超时 | `RCS-6001`（`action` 已记录，可重试） |
+| 成功 | 200 + 上列响应；`phase` 为电梯当前七阶段之一 |
+
+**电梯通信态来源（裁定 C-11）**：`elevator.state`（WS）与电梯列表/详情中的 `commState ∈ online/offline/fault` 统一取自 `resource.comm_state`，关联键为 `(map_id, type='elevator', code=elevator.code)`（1:1）。`elevator` 表不新增 `comm_state` 列，避免双写；BFF 查询时 join `resource`。
+
+#### 4.2.10 地图图数据与校验
+
+裁定 C-12、C-10。
+
+**`GET /api/v1/maps/{id}/graph`** 响应 `data`：
+
+| 数组 | 字段（camelCase） |
+| --- | --- |
+| `floors[]` | `floorId:int, name, originX, originY, zIndex` |
+| `areas[]` | `areaId, floorId, name, parentAreaId?, boundary:[[x,y]], capacity, state, allowedVehicleTypes?` |
+| `stations[]` | `stationId, floorId, areaId, type, x, y, yaw?, elevatorId?, attrs:{}` |
+| `edges[]` | `edgeId, fromStation, toStation, direction(oneway/bidirectional), lengthM, maxSpeed?, roadClass(main/branch), costWeight, allowedVehicleTypes?, speedByType:{}` |
+| `locations[]` | `locationId, stationId, areaId, status(free/occupied/locked), lockReason?` |
+
+另含顶层 `mapId`、`draftVersion:int`、`updatedAt`。`type` 取值见 8.2 站点类型；`state`/`status` 为运行时值，编辑保存不得回写这两个字段。
+
+**`PUT /api/v1/maps/{id}/graph`** 请求（增量 diff + 乐观锁）：
+
+```json
+{
+  "draftVersion": 12,
+  "changes": {
+    "floors":    { "upsert": [], "delete": [] },
+    "areas":     { "upsert": [], "delete": [] },
+    "stations":  { "upsert": [ { "stationId": "S-101", "floorId": 2, "areaId": "A1", "type": "normal", "x": 12.3, "y": 5.6 } ], "delete": ["S-099"] },
+    "edges":     { "upsert": [], "delete": [] },
+    "locations": { "upsert": [], "delete": [] }
+  }
+}
+```
+
+| 规则 | 内容 |
+| --- | --- |
+| `upsert` 语义 | 按主键**整体替换**（PUT），未提供的可选字段置空；不做字段级 merge |
+| `delete` | 按主键删除；仅影响草稿，已发布快照不变 |
+| 缺省段 | 未出现的实体段不做任何变更 |
+| 上限 | 单段 ≤5000 个对象，请求 ≤10MB；超限 `RCS-1001` |
+| 版本冲突 | `draftVersion` 与库不一致 → HTTP 409 + `RCS-1002`，`detail.currentDraftVersion` 供前端刷新 |
+| 响应 | `{ "draftVersion": 13, "applied": { "stations": {"upserted":1,"deleted":1}, "...": {} }, "warnings": [] }` |
+
+**`POST /api/v1/maps/{id}/validate`** 请求 `{ "draftVersion": 13 }`（可选；提供则校验该版本），响应：
+
+```json
+{
+  "valid": false,
+  "draftVersion": 13,
+  "blocking": [
+    { "code": "MAP-E01", "kind": "blocking", "targetType": "station",
+      "targetId": "S-9", "floorId": 2, "message": "孤立站点：无任何边连接" }
+  ],
+  "warnings": [
+    { "code": "MAP-W01", "kind": "warning", "targetType": "station",
+      "targetId": "S-101", "floorId": 2, "message": "站点间距 0.4m 小于最小值 0.8m" }
+  ],
+  "stats": { "floors": 2, "areas": 6, "stations": 420, "edges": 860, "locations": 180, "isolatedStations": 1 }
+}
+```
+
+校验项结构固定为 `{code, kind, targetType, targetId, floorId, message}`；`kind` 是前端分级展示的**权威字段**，`code` 用于统计与对账，`message` 可直接展示。
+
+| 阻断码 | 判定 | | 警告码 | 判定 |
+| --- | --- | --- | --- | --- |
+| MAP-E01 | 孤立站点（无边连接） | | MAP-W01 | 站点间距小于最小值 |
+| MAP-E02 | 站点不可达（从任一入口不可达） | | MAP-W02 | 分支过长且无错车点 |
+| MAP-E03 | 站点坐标重复 | | MAP-W03 | 区域容量小于区内站点数 |
+| MAP-E04 | 边重合或重复（同起终点同向） | | MAP-W04 | 边缺少限速（按车型取默认） |
+| MAP-E05 | 库位未绑定站点 / 一站点多库位 | | MAP-W05 | 某楼层仅单梯服务（可用性风险） |
+| MAP-E06 | 电梯厅位/梯内位未绑定电梯 | | MAP-W06 | 库位编码不符合规范 |
+| MAP-E07 | 区域边界自相交或越界 | | MAP-W07 | 主干道断头（无末端连接） |
+| MAP-E08 | 单向边导致站点不可达 | | MAP-W08 | 未使用站点（无任务/无路径经过） |
+
+> 编码与需求编号 `REQ-MAP-xxx` 无关，不得混用；新增校验项须登记本表并同步 `contracts/CHANGELOG.md`。
+
+#### 4.2.11 枚举字典 `GET /api/v1/dict/enums`
+
+裁定 C-09。响应 `data` 为**对象**，键为字典名，值为数组；不返回分页：
+
+```json
+{
+  "data": {
+    "taskStatus": [
+      { "value": "wait", "label": "等待", "order": 1 },
+      { "value": "dispatch", "label": "已分派", "order": 2 }
+    ],
+    "locationStatus": [
+      { "value": "free", "label": "空闲", "order": 1 },
+      { "value": "occupied", "label": "占用", "order": 2 }
+    ]
+  }
+}
+```
+
+| 规则 | 内容 |
+| --- | --- |
+| 字典名 | `taskStatus`、`taskType`、`priority`、`agvStatus`、`locationStatus`、`areaState`、`alarmLevel`、`alarmStatus`、`elevatorPhase`、`elevatorCommState`、`roadClass`、`stationType`、`resourceType`、`resourceAction` |
+| `value` | 只返回**对外枚举值**（与第 8 章一致）；内部值不得外泄 |
+| 库位状态 | 仅 `free`/`occupied`；内部 `locked` **不得**出现在字典中（I-05 修复依据） |
+| `label` | 中文展示名，前端不得自行维护第二套映射 |
+| `order` | 可选，默认按数组序 |
+| 缓存 | 响应带 `ETag`，`Cache-Control: max-age=3600`；枚举变更须同步第 8 章与 `contracts/CHANGELOG.md` |
 
 ---
 
@@ -593,6 +870,23 @@ WSS /ws/v1?ticket=wt-...
 | `map.published` | mapId, versionNo, affectedVehicles | 事件时 | 否 |
 | `area.state` | areaId, state, vehiclesInArea | 事件时 | 是 |
 
+**领域事件 → WS topic 映射（裁定 C-08）**
+
+| 领域事件 `type`（Redis Stream） | WS `topic` | 生产者 | 说明 |
+| --- | --- | --- | --- |
+| `vehicle.telemetry` | `vehicle.position` | `rcs-vgw` | 位置/电量/状态摘要，2Hz/车，合并 |
+| `vehicle.status` | `vehicle.status` | `rcs-vgw` | 7 态变化 |
+| `vehicle.fault` | `vehicle.status` + `alarm` | `rcs-vgw`/`alarm` | 故障同时升告警（level=error） |
+| `order.ack` | `vehicle.command` | `rcs-vgw` | 指令 `issued/acked/failed` 三态 |
+| `task.created` / `task.stage_changed` / `task.terminal` | `task.status` | `rcs-sched` | 任务状态与 `seq/opTime` |
+| `resource.state` / `resource.occupied` | `resource.state` | `rcs-sched`/`rcs-vgw` | 资源占用与状态 |
+| `elevator.phase` | `elevator.state` | `elev` | 七阶段 + 门/方向/通信态 |
+| `map.published` | `map.published` | `rcs-api` | 版本与受影响数量 |
+| `area.state` | `area.state` | `rcs-api`/`are` | 五态与区内车辆数 |
+| `alarm.raise` / `alarm.ack` / `alarm.close` / `alarm.suppress` | `alarm` | `alarm` | 告警生命周期 |
+
+**映射规则**：WS 报文的 `topic` 是前端分支的**唯一依据**；领域事件 `type` 仅用于服务间，不得出现在 WS 报文顶层（I-02 修复依据）。`elevator.state.commState` 取自 `resource.comm_state`（C-11）。
+
 ### 6.4 续传、降级与背压
 
 | 场景 | 行为 |
@@ -646,7 +940,9 @@ WSS /ws/v1?ticket=wt-...
 | RCS-3002 | 409 | 状态不允许（如非 wait 取消） | 按钮置灰 + 原因 |
 | RCS-3003 | 409 | 地图存在阻断问题，禁止发布 | 跳校验结果 |
 | RCS-3004 | 409 | 任务仍被引用，无法删除 | 提示 |
-| RCS-4001 | 422 | 业务规则拒绝（容量满、车型不可通行） | 展示原因 |
+| RCS-3005 | 409 | 地图仅存在警告且未确认（`force=false`） | 提示警告清单，确认后以 `force=true` 重发 |
+| RCS-4001 | 422 | 业务规则拒绝（容量满、车型不可通行、无可用通知渠道） | 展示原因 |
+| RCS-4002 | 422 | 导出范围或条数超限（>90 天 / >5 万行） | 提示缩小筛选范围 |
 | RCS-5001 | 429 | 限流 | 退避重试 |
 | RCS-6001 | 503 | 依赖不可用（PG/Redis/分片无主） | 全局提示 + 自动重试 |
 | RCS-7001 | 422 | 配置非法（类型/越界，含 `field`） | 字段定位 |
@@ -704,9 +1000,13 @@ stateDiagram-v2
 | 资源控制动作 | free, occupied, lock, release | 4 |
 | 电梯阶段 | call, door_open, enter_done, door_close, arrive, door_open_exit, exit_done | 7 |
 | 告警等级 | info, warn, error, critical | 4（对应 NET-003 分级） |
+| 告警状态 | active, acked, closed, suppressed | 4 |
 | 区域状态 | normal, locking, locked, clearing, disabled | 5（ARE-004 五种） |
+| 电梯通信态 | online, offline, fault（取 `resource.comm_state`，C-11） | 3 |
+| 站点类型 | normal, location, charger, standby, handover, elevator_hall, elevator_inside, buffer, safe_park | 9 |
+| 道路等级 | main, branch | 2 |
 
-**映射规则**：内部状态可多于对外枚举；多状态并存时 AGV 状态取最严重者（`offline` > `error` > `manual` > `charging` > `work` > `transition` > `idle`）。
+**映射规则**：内部状态可多于对外枚举；多状态并存时 AGV 状态取最严重者（`offline` > `error` > `manual` > `charging` > `work` > `transition` > `idle`）。`GET /dict/enums` 只返回本表"对外"取值，内部值（如库位 `locked`）不得出库（C-09）。
 
 ---
 
@@ -726,8 +1026,80 @@ stateDiagram-v2
 
 ---
 
-## 10. 变更记录
+## 10. 附录 A 契约侧缺口裁定表（C-01～C-13）
+
+> 裁定对象：RCS-PROTO-ALIGN-001 第 2.2 节。原则：① 与 2.2 既有规范或实现口径一致者直接采纳；② 需要新语义的给出唯一口径并标注影响；③ 不引入与状态机/数据模型冲突的字段。
+
+**结论：13 项全部接受，0 项驳回。** 其中 9 项为"补齐定义"（不改变既有语义），4 项为"新增/收紧"（C-02 新增路由、C-04 新增错误码、C-06 必填 `mapId`、C-13 新增端点）。**对算法侧影响：0 项**（C 系列仅涉及 BFF/数据模型）。
+
+| ID | 缺口 | 裁定 | 契约落点 | 需跟进方 |
+| --- | --- | --- | --- | --- |
+| C-01 | 分页 `page` 嵌套与 2.2 冲突；列表缺 `failReason` | 接受 2.2 口径：**顶层 `page` + `data` 数组**；补 `failReason` | 2.2、4.2.1 | 前端（读取方式）、后端（已一致） |
+| C-02 | 告警屏蔽/通知重发路由缺失 | **新增** `POST /alarms/{id}/suppress`、`POST /alarms/{id}/notify` | 4.1、4.2.8、7.2、data-model `alarm.suppressed_until` | 后端（新端点 + 到期恢复）、前端 |
+| C-03 | 告警详情结构未定义 | 补齐四段 schema：顶层 + `rule` + `logs[]` + `notify[]` | 4.2.7 | 后端、前端 |
+| C-04 | 发布 warnings 未确认的错误码与 affected 明细 | **新增 `RCS-3005`**（仅警告未确认）；响应增 `affected.vehicles/tasks`，保留计数字段 | 4.2.3、7.2 | 后端、前端 |
+| C-05 | 电梯人工介入 body 未定义 | 定义 `{action, floor?, reason, confirm}` 与响应/错误码 | 4.2.9 | 后端（按 action 改造）、前端 |
+| C-06 | 区域接口无 `mapId`，`areaId` 非全局唯一 | **收紧**：`POST /areas/{id}/state` body 必填 `mapId`；列表/区内车辆加 `mapId` 查询参数 | 4.1、4.2.4 | 前端（加参数）、后端（补 `confirm` 校验） |
+| C-07 | `vehicleId` 语义不明 | 定为"UUID 或现场编码，先 UUID 后编码双匹配"；响应同时给 `vehicleId/vehicleCode` | 4.2.1 | 前端/后端（均已双匹配） |
+| C-08 | 领域事件 type 与 WS topic 映射缺失 | 补映射表；WS `topic` 是前端唯一分支依据 | 6.3 | 实时、前端、后端 |
+| C-09 | 字典响应结构未定义；内部 `locked` 外泄 | 定义对象型字典 schema；库位仅 `free/occupied` | 4.2.11、8.2 | 后端（移除 locked）、前端 |
+| C-10 | 校验 warning 无编码体系 | 定义 `MAP-E01..E08`（阻断）与 `MAP-W01..W08`（警告） | 4.2.10 | 后端、前端 |
+| C-11 | 电梯 `commState` 无数据模型列 | 取 `resource.comm_state`（1:1 join），不新增列 | 4.2.9、6.3、data-model 3.5 注 | 后端（join）、前端 |
+| C-12 | graph/validate 无字段级 schema | 补齐节点/边/库位/区域字段、`draftVersion` 乐观锁、校验项结构 | 4.2.10 | 后端、前端、第三方 |
+| C-13 | 告警导出无端点 | **新增** `GET /alarms/export`（CSV、≤90 天、≤5 万行、脱敏） | 4.1、4.2.8、7.2 | 后端、前端 |
+
+---
+
+## 11. 附录 B 各分支跟进 delta
+
+### B.1 前端（prototype / web）
+
+| # | 变更 | 对应 |
+| --- | --- | --- |
+| 1 | 列表读取改为 `res.data` 数组 + 顶层 `page`（禁止 `res.data.items`） | C-01 |
+| 2 | 任务列表显示 `failReason`（失败态） | C-01 |
+| 3 | 区域列表/状态/区内车辆请求统一携带 `mapId` | C-06 |
+| 4 | 告警：接 `suppress`/`notify`/`export` 三个接口；详情按 `rule/logs[]/notify[]` 渲染 | C-02、C-03、C-13 |
+| 5 | 地图发布：警告未确认时按 `RCS-3005` 提示"确认后重发"，不再复用 `RCS-3003` | C-04 |
+| 6 | 地图校验：阻断码改用 `MAP-E01..E08`，警告 `MAP-W01..W08`；分级以 `kind` 为准 | C-10 |
+| 7 | 电梯人工介入按 `action`（call/confirm_floor/release）+ `floor` 提交 | C-05 |
+| 8 | 字典按对象键读取；`locationStatus` 只允许 `free/occupied` | C-09 |
+| 9 | （遗留）WS 订阅/事件封包按第 6 章与 I-01/I-02 修复后再接真实通道 | C-08 |
+
+### B.2 后端（internal/api、realtime、worker）
+
+| # | 变更 | 对应 |
+| --- | --- | --- |
+| 1 | 新增 `POST /alarms/{id}/suppress`、`POST /alarms/{id}/notify`、`GET /alarms/export`；`rcs-worker` 增加屏蔽到期恢复 | C-02、C-13 |
+| 2 | 告警详情输出 `rule/logs/notify` 三段（映射 `alarm_event`、`notify_record`） | C-03 |
+| 3 | 地图发布：仅警告且 `force=false` 返回 `RCS-3005`；响应补 `affected` 明细（保留计数字段） | C-04 |
+| 4 | 电梯人工介入按 `action` 语义实现（替代字段 patch） | C-05 |
+| 5 | 区域状态强制校验 `mapId` 与 `confirm === true` | C-06 |
+| 6 | 字典移除 `locationStatus.locked`；错误码停止复用 `RCS-1002` 表示参数错误（I-04） | C-09、I-04 |
+| 7 | 地图 graph/validate 按 4.2.10 字段与 `MAP-E/W` 码输出 | C-10、C-12 |
+| 8 | 电梯 `commState` 从 `resource.comm_state` join 输出 | C-11 |
+| 9 | 数据库迁移：`alarm.suppressed_until` + `idx_alarm_time`（data-model v1.1） | C-02 |
+| 10 | （遗留）WS 订阅/信封/续传按 I-01/I-02/I-08 修复 | C-08 |
+
+### B.3 算法（internal/algo）
+
+| # | 结论 |
+| --- | --- |
+| 1 | **无变更**。C-01～C-13 均不触及算法输入输出、约束、时间预算或参数；`algorithm-contracts.md` v1.1 保持有效 |
+
+### B.4 文档
+
+| # | 变更 |
+| --- | --- |
+| 1 | 原型 `interaction-spec.md` 同步本文件第 4.2.7～4.2.11、附录 B.1 |
+| 2 | `data-model.md` 升 v1.1（`alarm.suppressed_until`、电梯通信态关联说明） |
+| 3 | 实现说明 `docs/implementation-notes.md` 登记 I-01～I-09 与本附录 B.2 的合并处理顺序 |
+
+---
+
+## 12. 变更记录
 
 | 版本 | 日期 | 变更人 | 变更内容 |
 | --- | --- | --- | --- |
 | v1.0 | 2026-12-17 | 架构师 | 首版：契约分层与治理、通用约定、对外 9 接口、BFF 全量接口、模块间 gRPC 与事件、WS 实时通道、错误码表、状态机与枚举、契约测试 |
+| v1.1 | 2026-12-17 | 架构师 | 裁定原型对齐报告 C-01～C-13（附录 A）：统一分页信封与列表形态、补 `failReason`、新增告警 suppress/notify/export 与详情 schema、发布 `RCS-3005` 与 `affected` 明细、电梯 manual/`commState`、区域 `mapId` 必填、`vehicleId` 双匹配、事件→topic 映射、字典 schema 与 `locked` 边界、校验码 `MAP-E/W`、graph/validate schema；新增错误码 `RCS-3005`、`RCS-4002`；附录 B 列各分支 delta |

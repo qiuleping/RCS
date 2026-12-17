@@ -83,15 +83,15 @@ type TaskListItem struct {
 	ClientID       string     `json:"clientId"`
 	Status         string     `json:"status"`
 	Priority       string     `json:"priority"`
-	VehicleID      string     `json:"vehicleId"`
-	VehicleCode    string     `json:"vehicleCode"`
+	VehicleID      *string    `json:"vehicleId"`
+	VehicleCode    *string    `json:"vehicleCode"`
 	MapID          string     `json:"mapId"`
 	SceneID        string     `json:"sceneId"`
 	Type           string     `json:"type"`
 	CurrentStation string     `json:"currentStation"`
 	CurrentLayer   int        `json:"currentLayer"`
-	WaitReason     string     `json:"waitReason"`
-	FailReason     string     `json:"failReason"`
+	WaitReason     *string    `json:"waitReason"`
+	FailReason     *string    `json:"failReason"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	DispatchedAt   *time.Time `json:"dispatchedAt"`
 	FinishedAt     *time.Time `json:"finishedAt"`
@@ -112,6 +112,8 @@ type TaskFilter struct {
 	Cursor   string
 	Limit    int
 }
+
+const maxTaskListLimit = 200
 
 const taskSelect = `
 	SELECT t.id::text, t.client_id, t.ext_task_id, COALESCE(t.scene_id::text,''), t.map_id::text, t.type, t.priority,
@@ -152,7 +154,8 @@ func (s *Store) GetTaskByExt(ctx context.Context, clientID, extTaskID string) (*
 	return t, err
 }
 
-func (s *Store) GetTask(ctx context.Context, id string) (*TaskDetail, error) {	t, err := scanTask(s.PG.QueryRow(ctx, taskSelect+` WHERE t.id=$1`, id))
+func (s *Store) GetTask(ctx context.Context, id string) (*TaskDetail, error) {
+	t, err := scanTask(s.PG.QueryRow(ctx, taskSelect+` WHERE t.id=$1`, id))
 	if pgErrNotFound(err) {
 		return nil, ErrNotFound
 	}
@@ -224,8 +227,11 @@ func (s *Store) GetTask(ctx context.Context, id string) (*TaskDetail, error) {	t
 }
 
 func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]TaskListItem, int, bool, string, error) {
-	if f.Limit <= 0 || f.Limit > 200 {
+	if f.Limit <= 0 {
 		f.Limit = 50
+	}
+	if f.Limit > maxTaskListLimit {
+		f.Limit = maxTaskListLimit
 	}
 	var where []string
 	var args []any
@@ -301,6 +307,17 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]TaskListItem, in
 			&t.CreatedAt, &t.DispatchedAt, &t.FinishedAt, &t.Version); err != nil {
 			return nil, 0, false, "", err
 		}
+		// 未分派/非对应状态的字段输出 null（裁定 C-01）。
+		t.VehicleID = emptyToNil(t.VehicleID)
+		t.VehicleCode = emptyToNil(t.VehicleCode)
+		t.WaitReason = emptyToNil(t.WaitReason)
+		t.FailReason = emptyToNil(t.FailReason)
+		if t.Status != "wait" {
+			t.WaitReason = nil
+		}
+		if t.Status != "failed" {
+			t.FailReason = nil
+		}
 		items = append(items, t)
 	}
 	hasMore := len(items) > f.Limit
@@ -338,6 +355,14 @@ func decodeCursor(s string) (time.Time, string, error) {
 		return time.Time{}, "", err
 	}
 	return c.T, c.ID, nil
+}
+
+// emptyToNil 空串统一输出 null（列表空值语义，裁定 C-01）。
+func emptyToNil(p *string) *string {
+	if p == nil || *p == "" {
+		return nil
+	}
+	return p
 }
 
 type CreateAction struct {
@@ -400,7 +425,8 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (*Task, bool
 		}
 		ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d", time.Now().UnixNano()), "type": "task.created", "version": 1,
 			"occurredAt": NowISO(), "mapId": in.MapID, "shardKey": in.MapID,
-			"payload": map[string]any{"taskId": taskID, "extTaskId": in.ExtTaskID, "clientId": in.ClientID, "status": "wait"}}
+			"payload": map[string]any{"taskId": taskID, "extTaskId": in.ExtTaskID, "clientId": in.ClientID, "status": "wait",
+				"vehicleId": "", "station": "", "layer": 0, "seq": 1, "opTime": NowISO()}}
 		return InsertOutbox(ctx, tx, ev["eventId"].(string), "ev:task", in.MapID, ev)
 	})
 	if err != nil {
@@ -495,7 +521,8 @@ func (s *Store) TransitionTask(ctx context.Context, in TransitionInput) (*Task, 
 		}
 		ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d-%s", time.Now().UnixNano(), in.TaskID[:8]), "type": evType, "version": 1,
 			"occurredAt": NowISO(), "mapId": mapID, "shardKey": mapID,
-			"payload": map[string]any{"taskId": in.TaskID, "from": in.From, "to": in.To, "seq": seq, "vehicleId": in.VehicleID, "station": station, "layer": layer}}
+			"payload": map[string]any{"taskId": in.TaskID, "status": in.To, "from": in.From, "to": in.To, "seq": seq,
+				"vehicleId": in.VehicleID, "station": station, "layer": layer, "opTime": NowISO()}}
 		if err := InsertOutbox(ctx, tx, ev["eventId"].(string), "ev:task", mapID, ev); err != nil {
 			return err
 		}
@@ -569,7 +596,8 @@ func (s *Store) SetTaskPriority(ctx context.Context, id, priority, actor, reason
 	return &d.Task, nil
 }
 
-type WaitTask struct {	TaskID      string
+type WaitTask struct {
+	TaskID      string
 	ExtTaskID   string
 	ClientID    string
 	MapID       string

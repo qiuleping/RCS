@@ -14,13 +14,20 @@ func (s *Server) handleListVehicles(w http.ResponseWriter, r *http.Request) {
 	if !s.require(w, r, "monitor.view") {
 		return
 	}
-	list, err := s.Store.ListVehicles(r.Context(), r.URL.Query().Get("mapId"), queryList(r, "status"),
-		r.URL.Query().Get("type"), r.URL.Query().Get("areaId"), queryInt(r, "floorId", 0))
+	list, total, hasMore, next, err := s.Store.ListVehiclesPage(r.Context(), store.VehiclePageFilter{
+		MapID:    r.URL.Query().Get("mapId"),
+		Statuses: queryList(r, "status"),
+		TypeCode: r.URL.Query().Get("type"),
+		AreaID:   r.URL.Query().Get("areaId"),
+		FloorID:  queryInt(r, "floorId", 0),
+		Cursor:   r.URL.Query().Get("cursor"),
+		Limit:    queryInt(r, "limit", 0),
+	})
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	httpx.Write(w, r, list)
+	httpx.WritePage(w, r, list, httpx.Page{Total: total, TotalExact: true, NextCursor: next, HasMore: hasMore})
 }
 
 func (s *Server) handleGetVehicle(w http.ResponseWriter, r *http.Request) {
@@ -93,7 +100,15 @@ func (s *Server) handleVehicleControl(w http.ResponseWriter, r *http.Request) {
 			"occurredAt": store.NowISO(), "mapId": v.MapID, "shardKey": v.MapID,
 			"payload": map[string]any{"commandId": commandID, "vehicleId": id, "vehicleCode": v.Code, "command": req.Command,
 				"params": req.Params, "taskId": deref(v.TaskID), "reason": req.Reason, "operator": httpx.Actor(r.Context())}}
-		return store.InsertOutbox(r.Context(), tx, ev["eventId"].(string), "cmd:vehicle", v.MapID, ev)
+		if err := store.InsertOutbox(r.Context(), tx, ev["eventId"].(string), "cmd:vehicle", v.MapID, ev); err != nil {
+			return err
+		}
+		// 三态第一态：issued 同步推送 WS vehicle.command（api-contract 4.2.5 / 6.3）。
+		issuedID := "evt-" + fmt.Sprintf("%d-issued", time.Now().UnixNano())
+		issued := map[string]any{"eventId": issuedID, "type": "vehicle.command", "version": 1,
+			"occurredAt": store.NowISO(), "mapId": v.MapID, "shardKey": v.MapID,
+			"payload": map[string]any{"vehicleId": id, "commandId": commandID, "command": req.Command, "state": "issued", "error": ""}}
+		return store.InsertOutbox(r.Context(), tx, issuedID, "ev:vehicle", v.MapID, issued)
 	})
 	if err != nil {
 		s.fail(w, r, err)

@@ -2,11 +2,18 @@ package realtime
 
 import (
 	"encoding/json"
+	"log/slog"
+	"net"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/gorilla/websocket"
 )
+
+// ioctlSIOCOUTQ 返回套接字内核发送队列未发送字节数（Linux）。
+const ioctlSIOCOUTQ = 0x5411
 
 // Event 是 WS 推送事件（api-contract 6.3）：topic 是前端分支的唯一依据。
 type Event struct {
@@ -18,10 +25,19 @@ type Event struct {
 }
 
 const (
-	batchWindow   = 50 * time.Millisecond
-	maxPending    = 2000
-	dropOldAbove  = 500
-	degradedAfter = 500
+	batchWindow    = 50 * time.Millisecond
+	maxPending     = 2000
+	dropOldAbove   = 500
+	degradedAfter  = 500
+	writeTimeout   = 30 * time.Second
+	slowWriteAfter = time.Second
+	ctrlQueue      = 8
+	// sendQueueHighWater：内核发送队列积压阈值，超过即视为慢消费者，暂停写数据帧。
+	sendQueueHighWater = 128 * 1024
+	// WS 关闭码（api-contract 6.5）
+	closeAuthFailed = 4401
+	closeSlowClient = 4408
+	closeInternal   = 4500
 )
 
 type client struct {
@@ -31,7 +47,8 @@ type client struct {
 	mapID    string
 	floors   map[int]bool
 	areas    map[string]bool
-	send     chan []byte
+	send     chan []byte // 数据帧（batch/snapshot 等）
+	ctrl     chan []byte // 控制帧（degraded），不参与丢弃
 	wake     chan struct{}
 	pending  []Event
 	closed   bool
@@ -58,8 +75,11 @@ func (h *Hub) Remove(c *client) {
 	delete(h.clients, c)
 	h.mu.Unlock()
 	c.mu.Lock()
-	c.closed = true
-	close(c.send)
+	if !c.closed {
+		c.closed = true
+		close(c.send)
+		close(c.ctrl)
+	}
 	c.mu.Unlock()
 }
 
@@ -102,31 +122,59 @@ func (c *client) enqueue(ev Event) {
 			}
 		}
 	}
+	degradedNow := false
 	if len(c.pending) >= dropOldAbove && ev.Topic == "vehicle.position" {
 		c.dropOldestPositionLocked()
+		degradedNow = c.markDegradedLocked("queue_overflow")
 	}
 	if len(c.pending) >= maxPending {
 		// 先丢最旧位置事件；任务/告警等关键事件不得丢弃（api-contract 6.4）。
 		c.dropAllPositionsLocked()
 		if len(c.pending) >= maxPending {
+			degradedNow = c.markDegradedLocked("queue_overflow") || degradedNow
 			c.mu.Unlock()
-			c.sendMessage(map[string]any{"type": "degraded", "mode": "polling", "pollIntervalMs": 3000,
-				"reason": "queue_overflow"})
+			if degradedNow {
+				c.pushDegraded("queue_overflow")
+			}
 			return
 		}
 	}
 	c.pending = append(c.pending, ev)
-	overflow := len(c.pending) >= degradedAfter && !c.degraded
-	if overflow {
-		c.degraded = true
+	if len(c.pending) >= degradedAfter && c.markDegradedLocked("queue_overflow") {
+		degradedNow = true
 	}
 	c.mu.Unlock()
-	if overflow {
-		c.sendMessage(map[string]any{"type": "degraded", "mode": "polling", "pollIntervalMs": 3000,
-			"reason": "queue_overflow"})
+	if degradedNow {
+		c.pushDegraded("queue_overflow")
 	}
 	select {
 	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+// markDegradedLocked 置降级标记，返回是否为首次（调用方需持锁）。
+func (c *client) markDegradedLocked(reason string) bool {
+	if c.degraded {
+		return false
+	}
+	c.degraded = true
+	return true
+}
+
+// pushDegraded 通过独立控制通道下发 degraded（队列满时也不丢）。
+func (c *client) pushDegraded(reason string) {
+	raw, err := json.Marshal(map[string]any{"type": "degraded", "mode": "polling", "pollIntervalMs": 3000, "reason": reason})
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	select {
+	case c.ctrl <- raw:
 	default:
 	}
 }
@@ -151,6 +199,8 @@ func (c *client) dropAllPositionsLocked() {
 	c.pending = out
 }
 
+// match 订阅过滤：topic + mapId + floorIds/areaIds（api-contract 6.1）。
+// 事件不含位置字段时视为“不可判定”，放行以免误伤任务/告警类事件。
 func (c *client) match(ev Event) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -163,19 +213,44 @@ func (c *client) match(ev Event) bool {
 	if len(c.topics) > 0 && !c.topics[ev.Topic] {
 		return false
 	}
-	if ev.Data != nil {
-		if len(c.floors) > 0 {
-			if f, ok := numOf(ev.Data["floorId"]); ok && !c.floors[int(f)] {
-				return false
-			}
-		}
-		if len(c.areas) > 0 {
-			if a, ok := ev.Data["areaId"].(string); ok && a != "" && !c.areas[a] {
-				return false
-			}
-		}
+	if len(c.floors) == 0 && len(c.areas) == 0 {
+		return true
+	}
+	floorID, hasFloor, areaID, hasArea := eventLocation(ev)
+	if len(c.floors) > 0 && hasFloor && !c.floors[floorID] {
+		return false
+	}
+	if len(c.areas) > 0 && hasArea && !c.areas[areaID] {
+		return false
 	}
 	return true
+}
+
+// eventLocation 按 topic 提取过滤字段；vehicle.position 的位置字段嵌套在 data.position 内。
+func eventLocation(ev Event) (floorID int, hasFloor bool, areaID string, hasArea bool) {
+	pick := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		if f, ok := numOf(m["floorId"]); ok {
+			floorID, hasFloor = int(f), true
+		}
+		if a, ok := m["areaId"].(string); ok && a != "" {
+			areaID, hasArea = a, true
+		}
+	}
+	switch ev.Topic {
+	case "vehicle.position", "vehicle.status":
+		if pos, ok := ev.Data["position"].(map[string]any); ok {
+			pick(pos)
+		}
+		pick(ev.Data)
+	case "area.state":
+		pick(ev.Data)
+	case "task.status", "alarm":
+		pick(ev.Data)
+	}
+	return
 }
 
 func numOf(v any) (float64, bool) {
@@ -209,16 +284,50 @@ func (c *client) writeLoop() {
 	ping := time.NewTicker(25 * time.Second)
 	defer ping.Stop()
 	for {
+		congested := c.congested()
+		if congested {
+			c.mu.Lock()
+			first := c.markDegradedLocked("queue_overflow")
+			c.mu.Unlock()
+			if first {
+				c.pushDegraded("queue_overflow")
+			}
+		}
+		// 控制帧优先：degraded 必须在数据帧之前送达；拥塞时先不写，待队列排空。
+		if !congested {
+			if raw, ok := c.popCtrl(); ok {
+				if !c.writeFrame(websocket.TextMessage, raw) {
+					return
+				}
+				continue
+			}
+		}
+		ctrlCh := c.ctrl
+		sendCh := c.send
+		if congested {
+			ctrlCh, sendCh = nil, nil
+		}
 		select {
-		case raw, ok := <-c.send:
+		case raw, ok := <-ctrlCh:
 			if !ok {
 				return
 			}
-			_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := c.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+			if !c.writeFrame(websocket.TextMessage, raw) {
+				return
+			}
+		case raw, ok := <-sendCh:
+			if !ok {
+				return
+			}
+			if !c.writeFrame(websocket.TextMessage, raw) {
 				return
 			}
 		case <-c.wake:
+			if congested {
+				// 慢消费者：保留 pending（按阈值丢弃最旧位置），等内核队列排空后继续。
+				time.Sleep(40 * time.Millisecond)
+				continue
+			}
 			timer := time.NewTimer(batchWindow)
 		wait:
 			for {
@@ -237,17 +346,94 @@ func (c *client) writeLoop() {
 			if err != nil {
 				continue
 			}
-			_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := c.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+			if !c.writeFrame(websocket.TextMessage, raw) {
 				return
 			}
 		case <-ping.C:
-			_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				c.shutdown(closeInternal, "write_timeout")
 				return
 			}
 		}
 	}
+}
+
+// congested 读取内核发送队列字节数，判断客户端是否已停止消费。
+func (c *client) congested() bool {
+	tcp, ok := c.conn.UnderlyingConn().(*net.TCPConn)
+	if !ok {
+		return false
+	}
+	raw, err := tcp.SyscallConn()
+	if err != nil {
+		return false
+	}
+	out := 0
+	var errno syscall.Errno
+	_ = raw.Control(func(fd uintptr) {
+		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, fd, ioctlSIOCOUTQ, uintptr(unsafe.Pointer(&out)))
+	})
+	if errno != 0 {
+		return false
+	}
+	return out > sendQueueHighWater
+}
+
+func (c *client) popCtrl() ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	select {
+	case raw, ok := <-c.ctrl:
+		return raw, ok
+	default:
+		return nil, false
+	}
+}
+
+// writeFrame 写一帧；慢写（>1s）判定降级，写超时/失败时下发 degraded + 4408 关闭帧。
+func (c *client) writeFrame(kind int, raw []byte) bool {
+	start := time.Now()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	err := c.conn.WriteMessage(kind, raw)
+	if time.Since(start) >= slowWriteAfter {
+		c.mu.Lock()
+		first := c.markDegradedLocked("queue_overflow")
+		c.mu.Unlock()
+		if first {
+			c.pushDegraded("queue_overflow")
+		}
+	}
+	if err != nil {
+		c.shutdown(closeInternal, "write_timeout")
+		return false
+	}
+	return true
+}
+
+// shutdown 尽力下发 degraded 与关闭帧（契约 6.4/6.5），随后关闭连接。
+func (c *client) shutdown(code int, reason string) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	c.mu.Unlock()
+	slog.Warn("ws 关闭连接", "connectionId", c.connID, "code", code, "reason", reason)
+	_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	if raw, err := json.Marshal(map[string]any{"type": "degraded", "mode": "polling", "pollIntervalMs": 3000, "reason": "ws_unavailable"}); err == nil {
+		// 慢消费者恢复读取后应能收到 degraded + 关闭帧，因此给控制帧留出排空窗口（6s）。
+		_ = c.conn.SetWriteDeadline(time.Now().Add(6 * time.Second))
+		_ = c.conn.WriteMessage(websocket.TextMessage, raw)
+	}
+	_ = c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(6*time.Second))
+	_ = c.conn.Close()
+}
+
+// CloseWithCode 主动以契约关闭码结束连接（鉴权失败等，api-contract 6.5）。
+func (c *client) CloseWithCode(code int, reason string) {
+	c.shutdown(code, reason)
 }
 
 func (c *client) sendJSON(v any) {
@@ -256,13 +442,20 @@ func (c *client) sendJSON(v any) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return
 	}
 	select {
 	case c.send <- raw:
+		c.mu.Unlock()
 	default:
+		// 发送队列满 → 降级为轮询，并保证 degraded 走控制通道。
+		first := c.markDegradedLocked("queue_overflow")
+		c.mu.Unlock()
+		if first {
+			c.pushDegraded("queue_overflow")
+		}
 	}
 }
 

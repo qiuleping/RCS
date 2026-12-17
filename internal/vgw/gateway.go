@@ -6,10 +6,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/qiuleping/RCS/internal/platform/config"
 	"github.com/qiuleping/RCS/internal/space"
 	"github.com/qiuleping/RCS/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
 // Gateway 车辆接入网关：订阅车辆命令流，模拟/接入 VDA5050 遥测并发布领域事件。
@@ -29,6 +29,8 @@ type simVehicle struct {
 	Code       string
 	TypeCode   string
 	Status     string
+	Lifecycle  string
+	Published  string
 	Battery    int
 	Pos        store.Position
 	MaxSpeed   float64
@@ -99,8 +101,17 @@ func (g *Gateway) load(ctx context.Context) error {
 		}
 		sim := &mapSim{Graph: graph, Vehicles: map[string]*simVehicle{}}
 		for _, v := range vehicles {
-			sv := &simVehicle{ID: v.ID, Code: v.Code, TypeCode: v.TypeCode, Status: v.Status, Battery: v.Battery,
-				Pos: v.Position, MaxSpeed: speeds[v.TypeCode]}
+			// 仅接入生命周期为 active 的车辆；停用/维护车辆保持 DB 原状态。
+			if v.Lifecycle != "" && v.Lifecycle != "active" {
+				continue
+			}
+			status := v.Status
+			// 启动预热：网关能读到车辆即视为在线，offline→idle，避免 seed 后延迟启动导致整队永久离线。
+			if status == "offline" || status == "" {
+				status = "idle"
+			}
+			sv := &simVehicle{ID: v.ID, Code: v.Code, TypeCode: v.TypeCode, Status: status, Lifecycle: v.Lifecycle,
+				Published: status, Battery: v.Battery, Pos: v.Position, MaxSpeed: speeds[v.TypeCode]}
 			if sv.MaxSpeed <= 0 {
 				sv.MaxSpeed = 1.5
 			}
@@ -136,9 +147,12 @@ func (g *Gateway) step(ctx context.Context) {
 		n := 0
 		now := time.Now()
 		for _, v := range sim.Vehicles {
-			// 离线车辆不产生遥测；故障/手动车辆保持心跳但不动。
-			if v.Status == "offline" {
+			if v.Lifecycle != "" && v.Lifecycle != "active" {
 				continue
+			}
+			// 心跳即在线证据：网关仍在接入的车辆不允许停留在 offline（否则离线成为单向门）。
+			if v.Status == "" || v.Status == "offline" {
+				v.Status = "idle"
 			}
 			movable := v.Status != "error" && v.Status != "manual"
 			moved := false
@@ -195,12 +209,23 @@ func (g *Gateway) step(ctx context.Context) {
 			}
 			if moved || now.Unix()%2 == 0 {
 				v.Pos.At = &now
+				// 拍平载荷（api-contract 6.3）：vehicleId,x,y,yaw,floorId,areaId,battery,status。
 				g.publishEvent(ctx, pipe, mapID, "vehicle.telemetry", map[string]any{
-					"vehicleId": v.ID, "vehicleCode": v.Code, "status": v.Status, "battery": v.Battery, "position": v.Pos})
+					"vehicleId": v.ID, "vehicleCode": v.Code, "status": v.Status, "battery": v.Battery,
+					"x": v.Pos.X, "y": v.Pos.Y, "yaw": v.Pos.Yaw, "floorId": v.Pos.FloorID,
+					"areaId": v.Pos.AreaID, "stationId": v.Pos.StationID, "at": now})
 				n++
 			}
 			if persist {
 				states = append(states, store.VehicleState{ID: v.ID, Status: v.Status, Battery: v.Battery, Pos: v.Pos})
+			}
+			// 状态变化单独推送 vehicle.status（7 态变化事件，api-contract 6.3）。
+			if v.Status != v.Published {
+				g.publishEvent(ctx, pipe, mapID, "vehicle.status", map[string]any{
+					"vehicleId": v.ID, "vehicleCode": v.Code, "status": v.Status, "internalStatus": v.Status,
+					"battery": v.Battery, "taskId": v.TaskID, "updatedAt": store.NowISO()})
+				v.Published = v.Status
+				n++
 			}
 			if n >= 350 {
 				_, _ = pipe.Exec(ctx)

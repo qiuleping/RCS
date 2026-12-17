@@ -3,6 +3,7 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -40,23 +41,31 @@ func Handler(hub *Hub, snapshot func(context.Context, string) (*Snapshot, error)
 	consume func(context.Context, string) (string, error),
 	replay func(context.Context, string, string) ([]Event, error), logger *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ticket := r.URL.Query().Get("ticket")
-		if ticket == "" {
-			http.Error(w, "missing ticket", http.StatusUnauthorized)
-			return
-		}
-		user, err := consume(r.Context(), ticket)
-		if err != nil {
-			http.Error(w, "invalid ticket", http.StatusUnauthorized)
-			return
-		}
+		// 先升级再校验票据：契约 6.5 要求鉴权失败以 WS 关闭码 4401 结束（而非 HTTP 401）。
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			logger.Warn("ws upgrade failed", "err", err)
 			return
 		}
+		ticket := r.URL.Query().Get("ticket")
+		if ticket == "" {
+			closeWS(conn, 4401, "missing ticket")
+			return
+		}
+		user, err := consume(r.Context(), ticket)
+		if err != nil {
+			code := 4401
+			reason := "invalid ticket"
+			if errors.Is(err, ErrTicketExpired) {
+				code, reason = 4408, "ticket expired"
+			} else if !errors.Is(err, ErrTicketInvalid) {
+				code, reason = 4500, "auth backend error"
+			}
+			closeWS(conn, code, reason)
+			return
+		}
 		c := &client{conn: conn, topics: map[string]bool{}, floors: map[int]bool{}, areas: map[string]bool{},
-			send: make(chan []byte, 256), wake: make(chan struct{}, 1), user: user,
+			send: make(chan []byte, 256), ctrl: make(chan []byte, ctrlQueue), wake: make(chan struct{}, 1), user: user,
 			connID: "ws-" + time.Now().Format("20060102150405.000000")}
 		hub.Add(c)
 		c.sendMessage(map[string]any{"type": "hello", "connectionId": c.connID,
@@ -165,4 +174,9 @@ func sendSnapshot(ctx context.Context, c *client, snapshot func(context.Context,
 
 func (c *client) sendError(code, message string) {
 	c.sendMessage(map[string]any{"type": "error", "code": code, "message": message})
+}
+
+func closeWS(conn *websocket.Conn, code int, reason string) {
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(time.Second))
+	_ = conn.Close()
 }

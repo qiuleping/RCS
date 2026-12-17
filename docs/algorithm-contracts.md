@@ -3,9 +3,9 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档编号 | RCS-ALG-CT-001 |
-| 版本 | v1.1（缺口裁定后修订；v1.0 为初版） |
+| 版本 | v1.5（登记输出生命周期 G-33、零值插件 G-34 与发布门禁 R3） |
 | 日期 | 2026-12-17 |
-| 缺口裁定 | 算法侧 28 项（G-01～G-28）逐项裁定见附录 A；需算法侧修改：G-12（P1，安全相关）、G-10（P3）；G-17 常量清理为可选 |
+| 缺口裁定 | 算法侧 34 项（G-01～G-34）逐项裁定见附录 A；需算法侧修改：G-12（P1）、G-10/G-30（P3）、G-34（进行中）；G-31/G-32 已在 b365558 闭环；G-17 常量清理为可选 |
 | 读者 | 算法工程师（实现方）、调度核心开发（宿主实现方）、测试 |
 | 上游依据 | REQ-ALG-001、REQ-ALG-003、REQ-SCH-002/003/005、REQ-CHG-001/002、REQ-NFR-002、RCS-SCOPE-001 |
 | 配套文档 | [系统架构](architecture.md) ｜ [接口契约](api-contract.md) ｜ [数据模型](data-model.md) ｜ [需求落位](traceability.md) |
@@ -113,6 +113,7 @@ type Plugin interface {
 | 超时 | 宿主以 `context.WithTimeout` 包裹；超时即取消并降级 | 该次决策失败，任务/车辆保持原状态 |
 | panic | 宿主 `defer recover()`；记录 `plugin_degrade_event` | 调度不中断（REQ-ALG-003 判据 1） |
 | 并发 | 同一插件实例可能被多个任务并发调用，必须线程安全 | 数据竞争视为缺陷 |
+| 输出所有权 | 输出所有权在返回时转移宿主；允许插件复用缓冲，但须满足 2.7 的最短生命周期；宿主跨周期/异步保留必须深拷贝 | 宿主违反=P1；插件违反=P2 |
 | 确定性 | 相同输入 + 相同 `Input.Seed` → 相同输出（不含耗时/时间戳/随机值，可复现回放） | 影响验收复算与问题定位 |
 | 副作用 | 无 I/O、无全局可变状态、无日志副作用（只填 `Output.Meta`） | 评审不通过 |
 | 内存 | 不得无界分配；不得持有 `Input` 内切片引用 | 长跑内存增长视为缺陷 |
@@ -210,7 +211,7 @@ type ActionSnapshot struct {
 | 输出 | 原因字段 | 有效期字段 | `Meta` 内容 |
 | --- | --- | --- | --- |
 | `DispatchOutput` | `Reason string`（必填） | `ValidUntil`（可选） | 候选数、评分项、目标区域等确定性值 |
-| `PlanOutput` | `Reasons []DecisionReason`（≥1 条） | **无**：由宿主按缓存 TTL 与 `MapVersion` 管理 | 搜索节点数、电梯候选等确定性值 |
+| `PlanOutput` | `Reasons []DecisionReason`（≥1 条；同站场景为 `same_station`，见 4.3） | **无**：由宿主按缓存 TTL 与 `MapVersion` 管理 | 搜索节点数、电梯候选等确定性值 |
 | `TrafficOutput` | 每条 `Grant/Denial/Yield/Rollback/DeadlockResolution` 自带 `Reason`，另有 `Reasons map[vehicleID]string` 汇总 | 无：按周期有效 | 竞争者数、授权数等确定性值 |
 | `ChargingOutput` | `Reason string`（必填） | `ValidUntil`（可选） | 阈值、桩数、策略名等确定性值 |
 
@@ -222,7 +223,7 @@ type ActionSnapshot struct {
 
 | 判定 | 示例 | 处理 |
 | --- | --- | --- |
-| 枚举越界 | `Action="go_charge"`；`Priority="urgent"` | 拒绝 + 降级 + 告警 |
+| 枚举越界 | `Action="go_charge"`；`Priority="urgent"`；原因码不在 4.3 白名单 | 拒绝 + 降级 + 告警 |
 | 引用不存在对象 | 车辆 ID/站点 ID/边 ID 不在快照中 | 拒绝 + 降级（REQ-ALG-003 判据 3） |
 | 违反硬约束 | 授权同一互斥锁给两车；把大车规划进禁行边 | 拒绝 + 降级 + 告警 |
 | 数值非法 | NaN/Inf、负代价、超时长为 0、SOC 越界 | 拒绝 |
@@ -230,6 +231,40 @@ type ActionSnapshot struct {
 | 超时 | 超过 `Budget` | 取消 + 降级 |
 
 降级统一行为：使用内置默认算法重算一次；仍失败则该任务本周期不决策（保持 `wait`/原状态），记 `plugin_degrade_event(kind, plugin, scene, reason, at)` 并产生告警（含插件名、场景、时间、原因）。
+
+### 2.6 输出生命周期与所有权（G-33）
+
+> 背景：为降低分配，插件可用固定槽位复用输出缓冲（管制为 2 槽环形工作区）。此时返回的 `Grants/Denials` 等切片在下一次同实例调用时可能被覆盖。**槽位互斥只保证"调用期间"该槽不被其他调用占用，不保证"返回后"内容可变性**；宿主不得据此长期持有输出。
+
+| 编号 | 规则 | 责任方 |
+| --- | --- | --- |
+| OL-1 | 输出所有权在返回时转移宿主；插件不得在返回后由任何 goroutine 改写已返回对象 | 插件 |
+| OL-2 | 插件可复用缓冲，但必须保证已返回输出**在下一次同实例调用开始前不被改写**；采用 K 槽（K≥2）可延长，但契约只保证 1 次调用的宽限，宿主不得依赖更多 | 插件 |
+| OL-3 | 宿主必须在**同一调度周期内同步消费**输出（`CycleID` 对应的决策应用完成前）；不得跨周期、跨 goroutine 或投递到异步队列后继续读 | 宿主 |
+| OL-4 | 宿主如需保留（决策日志、事件、回调、重试、跨周期比较），必须**深拷贝**：切片重建、元素值复制、嵌套 map/切片递归复制；仅复制切片头不算 | 宿主 |
+| OL-5 | 同周期多次调用同一插件时，宿主应消费完上一次输出后再发起下一次；若必须并行，各自在返回后立即深拷贝 | 宿主 |
+| OL-6 | 插件无法保证 OL-2（如单槽缓冲）时，必须每次返回新分配对象 | 插件 |
+
+```go
+// 错误：异步日志/事件持有插件输出指针，后续调用会改写（实测 Grants 1000 → 1）
+go decisionLog.Write(out)
+// 正确：同周期消费，或返回后立即深拷贝再异步
+go decisionLog.Write(cloneTrafficOutput(out))
+```
+
+**违反后果**
+
+| 违反方 | 后果 | 定级 |
+| --- | --- | --- |
+| 宿主违反 OL-3/OL-4 | 读到被改写/已释放的锁集合，可能把失效授权写入世界态 → 互斥失效、两车同一路段 | **P1 安全缺陷**，阻断发布 |
+| 插件违反 OL-1/OL-2 | 返回后改写或宽限不足，宿主无法安全消费 | **P2 契约违约**，改实现或降为单槽即复制 |
+
+**校验方式**
+
+1. `go test -race`：并发调用插件 + 宿主延迟读取旧输出；未拷贝应触发数据竞争。
+2. 生命周期夹具：取得输出 `O1` → 再调用 3 次 → 断言**宿主保存的副本**与 `O1` 原值一致；不得直接断言 `O1`（复用是允许的）。
+3. 代码审查：宿主不得把 `*TrafficOutput`、`[]Grant` 等存入跨周期结构、channel 或异步日志队列；入队/落库前必须已完成深拷贝。
+4. 插件侧：连续调用 3 次，在第 2 次调用开始前读取第 1 次输出并断言未被改写；禁止后台 goroutine 写输出。
 
 ---
 
@@ -522,6 +557,7 @@ type PlanWeights struct {
 2. **`EdgesFrom` 语义**（裁定 G-04）：宿主负责展开双向边，返回项 `From == s`。宿主校验 PH-2 可容忍"原始方向"的写法（`direction=bidirectional` 且 `From/To` 反向），但插件应优先按展开后的视图实现。
 3. **`EdgeView` 不含宽/高/载重**（裁定 G-05）：v1.0 的边级通行闸门是 `AllowedTypes` + 动态 `ForbiddenTypes`；几何尺寸（巷道宽、转弯半径、轿厢尺寸）由地图静态校验（MAP-006 八类 + G-11 几何校验）和宿主派单前置过滤承担，不进入规划插件输入。v1.1 如需按边限高限宽，再增 `MinWidthMM/MaxHeightMM`。
 4. **`Elevators` 必须完整**（裁定 G-12）：宿主为图中每个 `ConnectorView` 提供 `ElevatorOption`。**缺失 = 不可用**（unknown ≠ available）：插件必须跳过缺失电梯的连接器；若所有可达连接器均不可用或缺失，返回 `ErrNoPath{Reason:"无可用电梯"}` 并等待，**不得用默认等待/乘梯时间兜底**（FLR-003 判据 2）。兜底常量 `15s/10s` 仅可用于"电梯存在但 `EstWaitSec/EstRideSec` 为 0"的估计补齐，不可用于缺失电梯。
+5. **服务楼层前置过滤**（裁定 G-31/ALG-001）：插件在枚举跨层候选时必须按 `ServedFloors` 过滤，要求该段换层的**两端楼层都在服务楼层内**；不得依赖宿主 PH-7 拒绝——PH-7 仅作兜底校验，一旦触发即记非法输出并降级（会造成可见的降级抖动）。该场景须有夹具：`ServedFloors` 不含目标层 → 不选该梯；全部不满足 → `ErrNoPath`。
 
 JSON 示例（截断）：
 
@@ -582,7 +618,7 @@ type ElevatorChoice struct {
 }
 
 type DecisionReason struct {
-    Code    string  // road_class_preferred/detour_congestion/elevator_low_wait/no_path
+    Code    string  // 见 4.3 白名单：road_class_preferred/detour_congestion/detour_over_limit/elevator_low_wait/same_station
     Message string
     Detail  map[string]any
 }
@@ -607,6 +643,23 @@ type DecisionReason struct {
 }
 ```
 
+**原因码白名单（裁定 G-30/ALG-011）**
+
+| `code` | 适用条件 | 语义/要求 |
+| --- | --- | --- |
+| `road_class_preferred` | 同层选路 | 主干道权重更低，说明优先的边 |
+| `detour_congestion` | 拥堵绕行 | 说明绕行路段与代价增量，不得超过 `maxDetourRatio` |
+| `detour_over_limit` | 按 4.6 重算后仍超过 `maxDetourRatio` | 必须返回基线路径与绕行路径中代价更优者；`Detail` 至少含 `baselineLengthM/actualLengthM/maxDetourRatio`（G-15） |
+| `elevator_low_wait` | 跨层多梯可达 | 说明综合代价差；`Detail` 至少含 `elevatorId/estWaitSec/estRideSec` |
+| `same_station` | 全部途经点相同（含起点=终点） | 返回**单段零边**路径（`Stations=[S]`、`Edges=[]`、`Cost/EtaSec/LengthM=0`、`ElevatorChoices=[]`），`Reasons` 至少一条 `same_station`，Message 例：“起点与终点相同，无需移动” |
+
+- `PlanOutput.Reasons` 必须 **≥1 条**，且 `code` 必须在上表白名单内；未知 code 视为非法输出（2.5）。
+- **无解不得用 `PlanOutput` 表达**：必须返回 `ErrNoPath`（PH-8），诊断文字放 `ErrNoPath.Reason`；v1.2 草案中的 `no_path` 原因码与 PH-8 冲突，v1.3 起从白名单移除。
+- **同站判定**：全部途经点的 `(mapId, stationId, floorId)` 完全相同；仅比较 `stationId` 会把跨层同名站点误判为同站。
+- `same_station` 只允许在全部途经点相同时出现；起终点不同却返回 `same_station` → 非法输出。
+- 宿主可在调用插件前对同站任务短路，但必须构造与插件一致的 `PlanOutput`（单段零边 + `same_station` 原因）并写入决策日志，不得只写日志而返回空 `Reasons`、也不得落库空 `Reasons`。
+- **白名单扩展**：新增原因码须登记本表并更新变更记录，算法与宿主按同一契约版本发布；宿主不得接受白名单外的 code。
+
 ### 4.3.1 跨层表示约定（裁定 G-13/G-14）
 
 1. **连接器内移动不是边**：厅位→梯内位、乘梯、梯内位→厅位的位移不写入 `Edges`；`Edges` 只表示同一楼层内的真实路径边，长度恒为 `len(Stations)-1`（与 PH-2 一致）。
@@ -630,6 +683,7 @@ type DecisionReason struct {
 | PH-7 | 跨层：(a) 段间楼层不同时 `ExitVia/EnterVia` 非空且符合 4.3.1；(b) 每个换层有且仅有一条 `ElevatorChoice`，电梯存在、可用、服务两楼层；(c) `Elevators` 缺失的电梯视为不可用 | 连接器校验 |
 | PH-8 | 不连通/无解必须返回 `ErrNoPath`，不得返回局部路径 | — |
 | PH-9 | `TotalCost` = 各段 `Cost` 之和（±1e-6）；`LengthM`/`EtaSec` 同 | 数值校验 |
+| PH-10 | `Reasons` ≥1 条且 `Code` 在 4.3 白名单；全部途经点相同时必须含 `same_station` 且路径为单段零边，非全同不得含 `same_station` | 原因与同站结构校验 |
 
 **软约束（目标）**
 
@@ -649,6 +703,7 @@ type DecisionReason struct {
 | 缓存命中 | 宿主直接返回，不调用插件（<5ms） |
 | 有效期 | `PlanOutput` 无 `ValidUntil`；有效期由宿主按缓存键 `(MapVersion, from, to, type, weights, budget)` 与 TTL（默认 5s）管理（裁定 G-11） |
 | 超时/非法 | 降级：① 查缓存旧路径（若起终点一致且边未封锁）② 退化为"到最近安全停靠位"的短路径 ③ 仍失败 → 任务挂起 + 告警（SCH-006 判据 3） |
+| 预算 | `PlanInput.Budget` 为宿主给定预算（默认 250ms，且不大于宿主硬超时）；插件须以 `min(ctx deadline, Meta.Now+Budget)` 作为内部子超时并据此收敛搜索，不得忽略；`Budget≤0` 按 250ms 处理；预算耗尽且无完整可行解 → 返回错误由宿主降级，**不得返回局部路径**（G-32） |
 | 无解 | 返回 `ErrNoPath{Reason: 无连通路径/被封锁/车型不可通行}`，宿主据此给用户明确原因（SCH-002 判据 3） |
 | 幂等 | 相同 `MapVersion + 起终点 + 权重 + Dynamic` 结果一致；`Seed` 仅用于平局打破 |
 
@@ -674,6 +729,8 @@ type DecisionReason struct {
 | maxCacheEntries | 50000 | 宿主任 LRU 容量 |
 
 **`maxDetourRatio` 口径（裁定 G-15）**：基线最短路 = 仅 `lengthWeight=1`、其余权重为 0 的 A*（不计拥堵、道路等级、电梯等待）。当结果 `LengthM > ratio × baseline.LengthM` 时，插件须以"去拥堵、去道路等级权重"的纯长度最优重算一次；若重算仍超限，返回两者中更优者并在 `Reasons` 标注 `detour_over_limit`，由宿主按现场策略决定接受或延后。
+
+**实现常量（裁定 G-32）**：搜索扩展上限（原 `maxExpansions`）、迭代轮数等实现细节常量**不得**作为 `ParamSpec` 暴露；确需现场可调时，须先登记本节（类型/默认/范围/热生效）并评审，否则由实现内部固定。
 
 ### 4.7 观测与验收
 
@@ -871,6 +928,19 @@ type DeadlockResolution struct {
 
 v1.0 不向插件传拓扑或候选停车位，避免每周期为每车计算候选集；插件不得编造站点 ID。
 
+**`Denial.Reason` 白名单（裁定 G-32/ALG-013）**
+
+| `reason` | 语义 | 附加要求 |
+| --- | --- | --- |
+| `resource_busy` | 目标锁/资源被他人持有 | `RetryAfterMs` > 0 |
+| `priority_lower` | 请求方优先级低于持有方 | 持有方优先级更高且未超过老化兜底 |
+| `deadlock_avoid` | 为解除/避免环而拒绝 | 应同时出现在 `Deadlocks` 或 `Reasons` 说明环 |
+| `capacity_full` | 区域/电梯容量已满 | 需给 `Lock` 与容量依据 |
+| `retry_after` | 无具体冲突，仅要求按 `RetryAfterMs` 重试（瞬时容量/策略节流） | `RetryAfterMs` > 0；对应实现常量 `DenialRetryAfter` |
+
+- `Denial.Reason` 必须 ∈ 上表白名单；未知值按非法输出处理（2.5）。
+- 白名单扩展规则同 4.3：登记本表 + 变更记录，算法与宿主同版本发布。
+
 ### 5.4 约束
 
 **硬约束（宿主校验，违反即非法）**
@@ -906,6 +976,7 @@ v1.0 不向插件传拓扑或候选停车位，避免每周期为每车计算候
 | 无授权 | 合法（全部 Denial），车辆停车等待；必须给 `RetryAfterMs` |
 | 批次应用顺序 | 宿主按 **① Rollbacks/Yields 释放 → ② Grants 授权 → ③ Denials 记录** 原子应用；本批次释放的锁下一周期才可再授权（TH-9，G-20） |
 | 死锁 | 即使插件未输出，宿主仍执行兜底检测（每 5 周期）并强制解除，避免插件缺陷导致永久死锁 |
+| 输出消费 | 本周期内消费完毕；跨周期/异步保留必须深拷贝（2.6 OL-3/OL-4），2 槽复用下第 3 次调用会覆盖第 1 次输出 |
 
 ### 5.6 可配置参数
 
@@ -1146,7 +1217,7 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
         h.degrade(p, in.Task.SceneID, "invalid_output", verr.Error())
         return h.fallback.Dispatch(ctx, in)
     }
-    h.decisionLog.Write(p, in, out)   // 异步批量落库
+    h.decisionLog.Write(p, in, cloneDispatchOutput(out))   // 异步落库前深拷贝（2.6 OL-4）
     return out, nil
 }
 ```
@@ -1158,7 +1229,7 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
 | 函数 | 覆盖 |
 | --- | --- |
 | `ValidateDispatch` | 3.4 的 DH-1～DH-4 + 数值合法性 |
-| `ValidatePlan` | 4.4 的 PH-1～PH-9（逐边连通、方向、封闭、能力、电梯服务楼层、代价一致性） |
+| `ValidatePlan` | 4.4 的 PH-1～PH-10（逐边连通、方向、封闭、能力、电梯服务楼层、代价一致性、原因码与 `same_station`） |
 | `ValidateTraffic` | 5.4 的 TH-1～TH-9；其中 TH-4 由宿主在构造请求与应用授权时校验，TH-9 由宿主的批次顺序（先释放后授权）保证 |
 | `ValidateCharging` | 6.4 的 CH-1～CH-9（含可达性、无桩退化、达标等待） |
 
@@ -1172,14 +1243,36 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
 | 选择 | 配置 `scene.algo.dispatch = "dispatch-nearest@1.0.0"`；变更需重启 | ALG-001 判据 1 |
 | 参数 | 界面修改 → `config_item` → 广播 → 下次调用生效（≤30s） | ALG-001 判据 3、SYS-006 |
 | 不可用插件 | 启动时报错拒绝启动（fail fast），不静默回退 | 避免"以为换了算法" |
+| 零值实例 | 插件必须由构造函数创建；宿主注册时校验非零值。插件方法对零值/未初始化实例必须返回错误而非 panic（G-34） | 避免单点崩溃拖垮调度周期 |
 | 隔离 | panic/timeout/非法输出 → 降级 + 告警，调度不中断 | ALG-003 判据 1 |
 
 ### 7.4 性能红线
 
-1. 插件内禁止分配大对象（>1MB/次）；候选/图访问用只读访问器，禁止整图复制。
-2. 禁止在插件内起 goroutine（返回后仍有活动即视为缺陷）。
-3. 任何缓存必须由宿主提供（路径缓存、距离矩阵），插件不得自建全局缓存（会破坏多实例一致性与内存可控）。
-4. 所有循环必须有上界（候选 ≤200、途经点 ≤8、电梯 ≤20）。
+> 修订（v1.3 复核 G-29/ALG-012）：原“禁止分配大对象（>1MB/次）”口径模糊，现拆为**单对象上限（代码审查判据）**与**单次调用累计分配预算（基准判据）**，两条独立判定。
+
+1. **单对象上限（硬，代码审查判据）**：插件单次 `make/new` 产生的任何**单个连续分配**（切片/映射/结构体）不得超过 **1MiB（1,048,576B）**；候选/图访问必须只读，禁止整图复制（全量 `GraphView` 副本、全量 map 重建必违规）。
+   - 宿主传入的只读快照（`GraphView`、`PlanInput` 各视图）由宿主分配，**不计入插件分配**；插件对其深拷贝的部分计入。
+   - Go 不暴露单对象大小，本项**不做运行时校验**：以代码审查 + `-memprofile` 分配点核对为证据；违反记 **P1 实现缺陷**，修复后方可发布。
+2. **单次调用累计分配预算（性能红线，不触发降级）**：
+
+| 算法 | 基准场景 | 累计预算 | 实测 `B/op` | 判定 |
+| --- | --- | --- | --- | --- |
+| 派单 | 200 候选 | ≤1MiB | 60,300 | 通过 |
+| 路径 | 10k 站点单层 | ≤12MiB | 8,764,639（8.36MiB） | 通过 |
+| 路径 | 10k 站点跨 3 层 | ≤8MiB | 5,427,597（5.18MiB） | 通过 |
+| 管制 | 2000 竞争者 | ≤4MiB | 2,184,349（2.08MiB） | 通过 |
+| 充电 | 单车（≤50 桩） | ≤1MiB | 3,410 | 通过 |
+| 充电 | 批量 ≤50 车/批 | ≤4MiB | 未测（v1.0 未启用批调用） | 待测 |
+
+   - 判定以 `go test -bench . -benchmem` 的 `B/op` 为准，1MiB=1,048,576B；测试报告的“8.76MB/5.43MB/2.18MB”为十进制标注，折算 MiB 后仍在预算内，ALG-012 累计口径**判定通过**。
+   - **跨层预算低于单层**的原因：跨层按“逐层分段规划、段间释放”实现，峰值取单层最大段而非三层叠加（实测 5.18MiB）；若改为三层并发展开，须重新裁定预算。
+   - **单对象证据状态**：测试报告只给 `B/op` 与 `allocs/op`，未附 pprof/代码审查结论；按“累计预算通过 + 无整图复制”暂判**有条件通过**，算法侧补 1 份“最大单次分配及大小”清单后关闭。
+   - 超累计预算或 `allocs/op` 明显偏高（如管制 9,150 次/op）：记 **P2 性能缺陷**，下迭代通过预分配/复用缓冲/减少临时 map 优化；**不判定非法输出、不触发降级**。
+   - 预算不构成对 200ms 周期的豁免：宿主并发上限=CPU 核数、路径缓存命中率 ≥70%；若周期 P99 受影响，先收紧预算或降低分配，不得以“未超预算”放行。
+   - 预算为首版基线，按目标硬件复测调整；调整须更新本表与变更记录。基准报告须附 `B/op`、`allocs/op`、P99 与最大单次分配。
+3. 禁止在插件内起 goroutine（返回后仍有活动即视为缺陷）。
+4. 任何缓存必须由宿主提供（路径缓存、距离矩阵），插件不得自建全局缓存（会破坏多实例一致性与内存可控）。
+5. 所有循环必须有上界（候选 ≤200、途经点 ≤8、电梯 ≤20）。
 
 ---
 
@@ -1187,10 +1280,12 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
 
 | 算法 | 默认实现 | 复杂度 | 目标耗时 |
 | --- | --- | --- | --- |
-| 派单 | 最近空闲车：`ETA + 0.3×队列 + 0.2×(100-电量)` 最小 | O(n log n)，n≤200 | ≤2ms |
+| 派单 | 最近可用车：按 3.4 默认权重与公式评分取最大（eta1.0 / queue0.3 / battery0.2 / idle0.1 / area0.2，`SafeSOC=minBattery`） | O(n log n)，n≤200 | ≤2ms |
 | 路径 | 分层 A*（欧氏距离可采纳启发；ALT 为可选优化，不要求预处理与全局缓存），跨层枚举可用电梯组合（≤3 部） | O(E log V)，10k 站点 | 单层 ≤40ms，跨 3 层 ≤150ms |
 | 管制 | 优先级 + FIFO + 60s 老化；路口互斥；环检测后低优先级回退 | O(V+E) | ≤3ms |
 | 充电 | 三段阈值状态机 + 最近可用桩 | O(m)，m≤50 | ≤1ms |
+
+**fallback 确定性（裁定 G-32/ALG-013）**：内置 fallback 必须与主算法同口径——使用 §3.4 默认权重与公式、`SafeSOC=minBattery`，时间只取 `Meta.Now`（禁止 `time.Now`/`time.Since`）；相同输入 + Seed 结果一致。路径/管制/充电 fallback 同样不得读取墙钟或全局状态。
 
 **fallback 必须是独立实现**，不得调用同一插件（避免插件缺陷导致双重失败）。
 
@@ -1204,7 +1299,7 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
 | --- | --- | --- |
 | 1 | Go 实现（`internal/algo/plugins/<kind>/<name>/`） | 实现对应接口，`Params()` 完整 |
 | 2 | 单元测试 + 夹具 | 覆盖本文档列出的场景；`go test ./...` 通过 |
-| 3 | 基准测试 | `go test -bench` 报告，达到 4.5/3.5/5.5/6.5 的时间预算 |
+| 3 | 基准测试 | `go test -bench . -benchmem` 报告，达到 4.5/3.5/5.5/6.5 的时间预算与 7.4 的分配预算 |
 | 4 | 参数说明 | 每个 `ParamSpec` 有标题、单位、默认、范围、调参建议 |
 | 5 | 目标函数说明 | 公式、权重含义、边界行为（无解/无候选/无桩） |
 | 6 | 回放验证 | 用模拟器 24h 轨迹回放，输出指标对比（完成时长、等待、死锁次数、充电次数） |
@@ -1218,6 +1313,7 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
 | 契约符合 | 输入输出字段、枚举、单位与本文档一致；无越界字段 |
 | 硬约束 | 校验函数 0 失败（压测与夹具） |
 | 时间 | 达到各自硬超时与目标耗时 |
+| 内存 | 单对象 ≤1MiB（代码审查；违反=P1 实现缺陷）；`B/op` 不超 7.4 累计预算（超出=P2，不降级）；证据须含 `-benchmem`、`-memprofile` 与最大单次分配 |
 | 确定性 | 相同输入 + 相同 Seed 输出一致（回放复现） |
 | 隔离 | 注入 panic/超时/非法输出后调度不中断、告警含插件名/场景/时间/原因 |
 | 可解释 | 每个决策有中文 `Reason`，界面可见 |
@@ -1241,11 +1337,11 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
 
 ---
 
-## 10. 附录 A 契约缺口裁定表（G-01～G-28）
+## 10. 附录 A 契约缺口裁定表（G-01～G-34）
 
-> 裁定对象：算法侧 `docs/algo/README.md` 第 5 节 28 项缺口。裁定原则：① 验收判据（安全、互斥、时长）优先于实现便利；② 契约不把插件无法执行的责任强加给插件（图拓扑、缓存、批次顺序归宿主）；③ 尽量接受实现口径，把返工压到最小。
+> 裁定对象：算法侧 `docs/algo/README.md` 第 5 节 28 项缺口 + 算法回归 ALG-011/ALG-012（G-29/G-30）+ 实现偏差 ALG-001/ALG-013（G-31/G-32）+ 复测遗留 R1/R2（G-33/G-34）。裁定原则：① 验收判据（安全、互斥、时长）优先于实现便利；② 契约不把插件无法执行的责任强加给插件（图拓扑、缓存、批次顺序归宿主）；③ 尽量接受实现口径，把返工压到最小；④ 已修复项也登记编号与证据，避免"修了但没入契约"再次漏出。
 
-**统计**：28 项 = **26 项接受并修订契约（算法侧不改代码）** + **2 项需算法侧修改**（G-12 P1、G-10 P3）；G-17 另附可选清理（P4）。
+**统计**：34 项 = **30 项接受并修订契约（算法侧不改代码）** + **3 项需算法侧修改**（G-12 P1、G-10 P3、G-30 P3）+ **1 项待算法分支修复**（G-34，进行中）；G-17 另附可选清理（P4）；**G-31/G-32 已在 `b365558` 闭环**。
 
 | 编号 | 缺口摘要 | 裁定 | 契约落点 | 算法侧动作 |
 | --- | --- | --- | --- | --- |
@@ -1277,6 +1373,12 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
 | G-26 | `interrupt` 是否带桩与目标电量未定义 | 接受 | 6.3 字段语义：可带当前桩，`TargetSOC=0` | 无 |
 | G-27 | 充电优先级无区间 | 接受 | 6.3：0–100，五档 100/90/80/60/50 | 无 |
 | G-28 | 已充至目标时 `(current,100]` 无解 | 接受 | 6.4 CH-8：达标返回 `wait`，不校验 `TargetSOC` | 无 |
+| G-29 | 7.4“单对象 >1MB”口径与实测 `B/op` 混淆（ALG-012） | 接受双层口径；**累计判定通过，单对象有条件通过** | 7.4：单对象 ≤1MiB（代码审查判据，P1）；累计预算：派单/充电单车 ≤1MiB、路径 10k 单层 ≤12MiB、跨 3 层 ≤8MiB、管制 2000 ≤4MiB、充电批量 ≤4MiB；超预算=P2，不降级 | 无必改；实测 8,764,639/5,427,597/2,184,349B 均达标；补“最大单次分配及大小”清单关闭单对象项；可选预分配优化 |
+| G-30 | 单站路径 `Reasons` 为空，校验未拦截（ALG-011） | 接受纳入；**owner 修正白名单** | 2.5/4.3/4.4 PH-10/7.2：新增 `same_station` 与白名单；**移除与 PH-8 冲突的 `no_path`、补回 v1.1 已引入的 `detour_over_limit`**；同站按 `(mapId,stationId,floorId)` 判等并返回单段零边；宿主短路须产出同等 `PlanOutput` | **改（P3）**：单站输出补 `same_station`；`ValidatePlan` 校验非空、白名单与同站零边结构 |
+| G-31 | 电梯未按 `ServedFloors` 过滤，选出不服务目标层的梯，靠 PH-7 拒绝（ALG-001） | 接受为**实现偏差**，契约口径不变、补前置义务 | 4.2 补充 5：插件枚举跨层候选时必须按 `ServedFloors` 过滤（两端楼层都在内），PH-7 仅兜底；新增夹具 | 已在 `b365558` 修复（过滤 + 夹具），契约固化，无新增返工 |
+| G-32 | 4 项 P4：`maxExpansions` 外露、`retry_after` 无常量、fallback 公式/时间源不一致、`Budget` 未落地（ALG-013） | 接受为**实现偏差 + 契约补明确** | 4.6 实现常量不外露；5.3 `Denial.Reason` 白名单（含 `retry_after`）；§8 fallback 用 3.4 公式与 `Meta.Now`；4.5 `Budget`=内部子超时、不得返回局部路径 | 已在 `b365558` 修复（移除 `maxExpansions`、补 `DenialRetryAfter`、fallback 对齐、Budget 落子超时），契约固化 |
+| G-33 | 管制 2 槽环形工作区：输出生命周期仅 2 周期，第 3 次调用覆盖第 1 次 Grants（R1，P2） | 接受缓冲复用，**限定生命周期**；"槽位互斥"只保护调用期间，不保护返回后读取 | 2.2/2.6/5.5/7.1：OL-1～OL-6（最短生命周期=至下一次同实例调用、同周期消费、跨周期/异步必须深拷贝）；违反定级（宿主 P1/插件 P2）；4 种校验方式 | 无必改（2 槽 ≥ OL-2 宽限）；补生命周期夹具与 `-race`；删除"并发调用由槽位互斥保护"的过度表述 |
+| G-34 | 零值插件实例调用 panic（R2，P3） | 接受为**实现偏差**；契约补零值边界 | 7.3：插件须由构造函数创建、宿主注册时校验非零、方法对零值返回错误而非 panic | 算法分支修复中；夹具：零值调用返回错误且不 panic |
 
 **需算法侧修改清单（按优先级）**
 
@@ -1284,9 +1386,26 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
 | --- | --- | --- | --- |
 | P1（安全，必改） | G-12 | 电梯缺失视为不可用；不可用连接器跳过；全部不可用时 `ErrNoPath("无可用电梯")`；兜底常量仅用于估计字段为 0 的情形 | 新增夹具：`Elevators` 为空 + 图有电梯连接器 → 返回 `ErrNoPath`；单梯缺失 → 路径绕用另一部或返回无解，不生成含缺失电梯的路径 |
 | P3（契约一致性） | G-10 | 从 `Params()` 移除 `cacheTTLSec`（宿主参数），保留 `maxDetourRatio` 等 | `Params()` 快照断言不含 `cacheTTLSec`；宿主表单只从宿主参数表读取 |
+| P3（契约一致性） | G-30 | 单站路径输出 `Reasons=[{code:"same_station",...}]`；`ValidatePlan` 校验 `Reasons` 非空、code 白名单、同站必含 `same_station` | 新增夹具：`Waypoints=[S,S]` → 1 段零边且 reason 非空；未知 code → 校验失败；非全同含 `same_station` → 校验失败 |
 | P4（可选清理） | G-17 | 删除未使用的 `DenialOneWayConflict` 常量，避免误用 | `grep oneway_conflict` 无代码引用（文档/宿主错误码除外） |
 
-**不需要修改的确认项**：其余 26 项的实现口径与本契约一致；其中 G-01/G-02/G-09/G-13/G-14/G-15/G-16/G-18/G-21/G-22/G-26/G-27 属"文档已明确、代码无需动"，G-03/G-04/G-05/G-06/G-07/G-08/G-11/G-17/G-19/G-20/G-23/G-24/G-25/G-28 属"实现已按合理口径落地、契约补齐定义"。
+**已闭环项（实现偏差，已在算法分支 `b365558` 修复）**
+
+| 编号 | 修复内容 | 契约侧动作 | 复核证据 |
+| --- | --- | --- | --- |
+| G-31（ALG-001） | 按 `ServedFloors` 过滤候选电梯 + 夹具 | 4.2 补充 5 固化"插件前置过滤、PH-7 仅兜底" | `ServedFloors` 不含目标层 → 不选该梯；全部不满足 → `ErrNoPath` |
+| G-32（ALG-013） | 移除 `maxExpansions`；补 `DenialRetryAfter`；fallback 改用 3.4 公式且仅用 `Meta.Now`；`Budget` 落为子超时 | 4.5 预算语义、4.6 实现常量、5.3 Denial 白名单、第 8 章 fallback 确定性 | `Params()` 不含 `maxExpansions`；fallback 回放一致；`Budget` 截断生效 |
+
+**发布前关闭清单（R1/R2/R3）**
+
+| 编号 | 项 | 关闭条件 | 证据/归属 |
+| --- | --- | --- | --- |
+| R1 | 管制输出生命周期（P2） | 2.6 OL-1～OL-6 生效；宿主改为同周期消费或深拷贝；`-race` + 生命周期夹具通过 | G-33；宿主 + 算法共同确认 |
+| R2 | 零值插件 panic（P3） | 算法分支修复合入；零值调用返回错误且不 panic | G-34；算法分支 |
+| R3 | 文档版本错位（发布门禁） | 集成分支 `docs/algorithm-contracts.md` = **v1.5**：含 2.6、PH-10、5 值原因码白名单（无 `no_path`）、G-01～G-34、`Denial.Reason` 白名单 | RG-01；集成分支负责人 |
+| RG-01 | 版本校验命令 | `grep -q 'v1.5' docs/algorithm-contracts.md && grep -q '### 2.6 输出生命周期' … && grep -q 'PH-10' … && grep -q 'OL-4' … && grep -q 'Denial.Reason' …` 全部为真；且与共享同名文件 MD5 一致 | 发布流水线 |
+
+**不需要修改的确认项**：其余 30 项的实现口径与本契约一致；其中 G-01/G-02/G-09/G-13/G-14/G-15/G-16/G-18/G-21/G-22/G-26/G-27/G-29/G-31/G-32/G-33 属"文档已明确或实现偏差已修复、代码无需再动"，G-03/G-04/G-05/G-06/G-07/G-08/G-11/G-17/G-19/G-20/G-23/G-24/G-25/G-28 属"实现已按合理口径落地、契约补齐定义"。
 
 ---
 
@@ -1296,3 +1415,7 @@ func (h *Host) InvokeDispatch(ctx context.Context, in *DispatchInput) (out *Disp
 | --- | --- | --- | --- |
 | v1.0 | 2026-12-17 | 架构师 | 首版：四类算法接口、输入输出结构、硬/软约束、目标函数、时间预算、降级与校验、参数表、交付与验收口径 |
 | v1.1 | 2026-12-17 | 架构师 | 裁定算法侧 28 项缺口（附录 A）：修订 2.2/2.4 输出字段与确定性、3.3/3.4 派单示例与区域压力公式、4.2 图访问器与电梯完整性、4.3.1 跨层表示、4.4 PH-2/4/7、4.5 有效期、4.6 参数归属与绕行口径、5.2/5.3 管制输入与回退语义、5.4 TH-4/TH-9、5.5 批次顺序、5.6 参数分离、6.3 充电字段语义、6.4 CH-1～CH-9、6.5 无桩、6.6 参数；新增需算法侧修改 2 项（G-12、G-10） |
+| v1.2 | 2026-12-17 | 架构师 | 裁定算法回归 2 项（G-29/ALG-012、G-30/ALG-011）：7.4 拆为单对象 <1MiB 硬上限与单次累计分配预算（含实测判定）；4.3 新增 `same_station` 原因码与白名单、4.4 新增 PH-10、2.5/7.2 增加原因码校验；9.1/9.2 补内存验收口径 |
+| v1.3 | 2026-12-17 | 架构师 | 契约 owner 复核 v1.2 两项裁决：① ALG-012 接受双层口径，累计预算判定通过（实测 8,764,639/5,427,597/2,184,349B，折算 8.36/5.18/2.08MiB）；单对象改为代码审查判据（违反=P1），证据待补故“有条件通过”，补充电批量 ≤4MiB、跨层预算依据与“不豁免 200ms 周期”；② ALG-011 接受，但白名单移除与 PH-8 冲突的 `no_path`、补回 v1.1 已引入的 `detour_over_limit`；`same_station` 按 `(mapId,stationId,floorId)` 判等、宿主短路须产出同等 `PlanOutput`；PH-10 增加零边结构校验 |
+| v1.4 | 2026-12-17 | 架构师 | 登记 G-31（ALG-001 电梯 `ServedFloors` 过滤，实现偏差）与 G-32（ALG-013 四项 P4，实现偏差）并固化：4.2 补充 5 增加插件前置过滤义务、4.5 明确 `Budget` 为内部子超时且不得返回局部路径、4.6 禁止实现常量外露、5.3 新增 `Denial.Reason` 白名单（含 `retry_after`）、第 8 章 fallback 统一用 3.4 公式与 `Meta.Now`；两项均已在 `b365558` 修复闭环，契约侧无新增返工 |
+| v1.5 | 2026-12-17 | 架构师 | 登记复测遗留 R1/R2/R3：G-33（R1，管制 2 槽复用导致输出跨调用改写）新增 2.6 输出生命周期与所有权（OL-1～OL-6、同周期消费或深拷贝、宿主违反=P1/插件违反=P2、`-race` 与生命周期夹具校验），同步 2.2/5.5/7.1；G-34（R2，零值插件 panic）在 7.3 补零值边界；R3（文档版本错位）登记为发布门禁 RG-01，集成分支须合入本版 v1.5；附录统计更新为 34 项 |

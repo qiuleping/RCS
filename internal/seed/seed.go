@@ -21,14 +21,14 @@ import (
 var demoJSON []byte
 
 type Demo struct {
-	Maps          []DemoMap          `json:"maps"`
-	Scenes        []DemoScene        `json:"scenes"`
-	VehicleTypes  []DemoVehicleType  `json:"vehicleTypes"`
-	Graphs        map[string]space.Graph `json:"graphs"`
-	Vehicles      []DemoVehicle      `json:"vehicles"`
-	Tasks         []DemoTask         `json:"tasks"`
-	Alarms        []DemoAlarm        `json:"alarms"`
-	Rules         []DemoRule         `json:"rules"`
+	Maps         []DemoMap              `json:"maps"`
+	Scenes       []DemoScene            `json:"scenes"`
+	VehicleTypes []DemoVehicleType      `json:"vehicleTypes"`
+	Graphs       map[string]space.Graph `json:"graphs"`
+	Vehicles     []DemoVehicle          `json:"vehicles"`
+	Tasks        []DemoTask             `json:"tasks"`
+	Alarms       []DemoAlarm            `json:"alarms"`
+	Rules        []DemoRule             `json:"rules"`
 }
 
 type DemoMap struct {
@@ -42,12 +42,12 @@ type DemoMap struct {
 }
 
 type DemoScene struct {
-	ID       string   `json:"id"`
-	Code     string   `json:"code"`
-	Name     string   `json:"name"`
-	Status   string   `json:"status"`
-	MapIDs   []string `json:"mapIds"`
-	AreaIDs  []string `json:"areaIds"`
+	ID         string   `json:"id"`
+	Code       string   `json:"code"`
+	Name       string   `json:"name"`
+	Status     string   `json:"status"`
+	MapIDs     []string `json:"mapIds"`
+	AreaIDs    []string `json:"areaIds"`
 	ExtClients []string `json:"extClients"`
 }
 
@@ -90,13 +90,13 @@ type DemoAction struct {
 }
 
 type DemoEvent struct {
-	Seq      int    `json:"seq"`
+	Seq      int     `json:"seq"`
 	From     *string `json:"from"`
-	To       string `json:"to"`
-	Source   string `json:"source"`
-	Operator string `json:"operator"`
-	At       string `json:"at"`
-	Reason   string `json:"reason"`
+	To       string  `json:"to"`
+	Source   string  `json:"source"`
+	Operator string  `json:"operator"`
+	At       string  `json:"at"`
+	Reason   string  `json:"reason"`
 }
 
 type DemoTask struct {
@@ -265,6 +265,14 @@ func (r *Runner) Run(ctx context.Context) error {
 		return mapCodes[mapID] + "-" + code
 	}
 	ids.vcode = vcode
+	// (client_id, ext_task_id) 全局唯一：非主地图的任务外部编码加地图前缀，避免种子静默丢行（D-13）。
+	tcode := func(mapID, ext string) string {
+		if mapID == primary || ext == "" {
+			return ext
+		}
+		return mapCodes[mapID] + "-" + ext
+	}
+	ids.tcode = tcode
 	for _, v := range demo.Vehicles {
 		mapID := mapUUID(v.MapID)
 		var id string
@@ -320,6 +328,8 @@ type idMaps struct {
 	Scene, Type, Vehicle, Task, Rule, Elevator map[string]string
 	// vcode 将原型中跨地图复用的车辆编码转换为全局唯一编码。
 	vcode func(mapID, code string) string
+	// tcode 将原型中跨地图复用的外部任务编码转换为全局唯一编码。
+	tcode func(mapID, extTaskID string) string
 }
 
 func allTypeIDs(ids *idMaps) []string {
@@ -452,6 +462,20 @@ func (r *Runner) insertMap(ctx context.Context, tx pgx.Tx, demo *Demo, m DemoMap
 			return err
 		}
 	}
+	// 电梯通信态唯一来源：每台电梯建 resource 行（C-11 / data-model 3.5 第 7 步）。
+	for _, e := range g.Elevators {
+		comm := "online"
+		if e.State == "offline" || e.State == "fault" {
+			comm = e.State
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO rcs.resource (map_id,type,code,floor_id,area_id,station_id,state,capacity,comm_state,attrs)
+			VALUES ($1,'elevator',$2,$3,NULL,NULL,$4,$5,$6,'{}'::jsonb)
+			ON CONFLICT (map_id,type,code) DO UPDATE SET state=EXCLUDED.state, comm_state=EXCLUDED.comm_state,
+				floor_id=EXCLUDED.floor_id, capacity=EXCLUDED.capacity, updated_at=now()`,
+			mapID, e.Code, e.CurrentFloor, defStr(e.State, "idle"), e.Capacity, comm); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -463,7 +487,7 @@ func (r *Runner) insertTask(ctx context.Context, tx pgx.Tx, t DemoTask, ids *idM
 		VALUES ($1,$2,NULLIF($3,'')::uuid,$4,$5,$6,$7,$8,NULLIF($9,'')::uuid,NULLIF($10,''),NULLIF($11,''),NULLIF($12,''),$13,$14,
 		NULLIF($15,''),NULLIF($16,''),NULLIF($17,''),$18,$19,$20,$21,$22,$23,$24)
 		ON CONFLICT (client_id,ext_task_id) DO NOTHING RETURNING id::text`,
-		t.ClientID, t.ExtTaskID, ids.Scene[t.SceneID], mapUUID(t.MapID), t.Type, t.Priority, t.Status, t.StatusSeq,
+		t.ClientID, ids.tcode(t.MapID, t.ExtTaskID), ids.Scene[t.SceneID], mapUUID(t.MapID), t.Type, t.Priority, t.Status, t.StatusSeq,
 		ids.Vehicle[t.MapID+"|"+t.VehicleCode], ids.vcode(t.MapID, t.RequestedVehicleCode), t.MachineType, t.Token, t.CarrierNos, defStr(t.Origin, "external"),
 		t.WaitReason, t.FailReason, t.CurrentStation, t.CurrentLayer, parseTime(t.CreatedAt), parseTimePtr(t.DispatchedAt),
 		parseTimePtr(t.StartedAt), parseTimePtr(t.FinishedAt), t.Version, jsonBytes(t.ExtPayload)).Scan(&taskID)

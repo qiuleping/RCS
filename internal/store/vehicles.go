@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -98,6 +99,84 @@ func (s *Store) ListVehicles(ctx context.Context, mapID string, statuses []strin
 	return out, rows.Err()
 }
 
+// VehiclePageFilter 车辆列表分页筛选（P-01：避免单次返回全量车队）。
+type VehiclePageFilter struct {
+	MapID    string
+	Statuses []string
+	TypeCode string
+	AreaID   string
+	FloorID  int
+	Cursor   string
+	Limit    int
+}
+
+const (
+	defaultVehiclePageLimit = 200
+	maxVehiclePageLimit     = 500
+)
+
+// ListVehiclesPage keyset 分页（按 code 升序），额外返回总数与下一页游标。
+func (s *Store) ListVehiclesPage(ctx context.Context, f VehiclePageFilter) ([]Vehicle, int, bool, string, error) {
+	if f.Limit <= 0 {
+		f.Limit = defaultVehiclePageLimit
+	}
+	if f.Limit > maxVehiclePageLimit {
+		f.Limit = maxVehiclePageLimit
+	}
+	where := ` WHERE v.deleted_at IS NULL AND ($1 = '' OR v.map_id::text = $1)`
+	args := []any{f.MapID}
+	if len(f.Statuses) > 0 {
+		where += ` AND v.status = ANY($2)`
+		args = append(args, f.Statuses)
+	} else {
+		where += ` AND ($2::text[] IS NULL)`
+		args = append(args, nil)
+	}
+	where += ` AND ($3 = '' OR vt.code = $3) AND ($4 = '' OR v.home_area_id = $4)`
+	args = append(args, f.TypeCode, f.AreaID)
+	if f.FloorID > 0 {
+		where += fmt.Sprintf(` AND COALESCE((v.position->>'floorId')::int,0) = $%d`, len(args)+1)
+		args = append(args, f.FloorID)
+	}
+	var total int
+	if err := s.PG.QueryRow(ctx, `SELECT count(*) FROM rcs.vehicle v
+		JOIN rcs.vehicle_type vt ON vt.id = v.type_id JOIN rcs.map m ON m.id = v.map_id`+where, args...).Scan(&total); err != nil {
+		return nil, 0, false, "", err
+	}
+	sql := vehicleSelect + where
+	if f.Cursor != "" {
+		sql += fmt.Sprintf(` AND v.code > $%d`, len(args)+1)
+		args = append(args, f.Cursor)
+	}
+	sql += fmt.Sprintf(` ORDER BY v.code LIMIT $%d`, len(args)+1)
+	args = append(args, f.Limit+1)
+	rows, err := s.PG.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, 0, false, "", err
+	}
+	defer rows.Close()
+	out := make([]Vehicle, 0, f.Limit+1)
+	for rows.Next() {
+		v, err := scanVehicle(rows)
+		if err != nil {
+			return nil, 0, false, "", err
+		}
+		out = append(out, *v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, "", err
+	}
+	hasMore := len(out) > f.Limit
+	if hasMore {
+		out = out[:f.Limit]
+	}
+	next := ""
+	if hasMore && len(out) > 0 {
+		next = out[len(out)-1].Code
+	}
+	return out, total, hasMore, next, nil
+}
+
 func (s *Store) GetVehicle(ctx context.Context, id string) (*Vehicle, error) {
 	v, err := scanVehicle(s.PG.QueryRow(ctx, vehicleSelect+` WHERE v.id=$1 AND v.deleted_at IS NULL`, id))
 	if pgErrNotFound(err) {
@@ -123,16 +202,17 @@ type VehicleState struct {
 }
 
 // BulkUpdateVehicleStates 批量刷新车辆最新位置/状态/心跳，单条 SQL 减少写放大。
+// 心跳即在线证据：状态直接跟随网关上报，允许 offline→idle 自动恢复（避免离线成为单向门）。
 func (s *Store) BulkUpdateVehicleStates(ctx context.Context, states []VehicleState) error {
 	if len(states) == 0 {
 		return nil
 	}
 	raw := marshal(states)
 	_, err := s.PG.Exec(ctx, `UPDATE rcs.vehicle v SET position=s.pos, battery=s.battery,
-		status = CASE WHEN v.status = 'offline' THEN v.status ELSE s.status END,
+		status = s.status,
 		last_heartbeat_at=now(), updated_at=now(), version=v.version+1
 		FROM jsonb_to_recordset($1::jsonb) AS s(id uuid, status text, battery int, pos jsonb)
-		WHERE v.id=s.id`, raw)
+		WHERE v.id=s.id AND v.deleted_at IS NULL`, raw)
 	return err
 }
 
@@ -140,7 +220,7 @@ func (s *Store) BulkUpdateVehicleStates(ctx context.Context, states []VehicleSta
 func (s *Store) UpdatePosition(ctx context.Context, vehicleID string, pos Position, battery int, status string) error {
 	pos.At = timePtr(time.Now())
 	_, err := s.PG.Exec(ctx, `UPDATE rcs.vehicle SET position=$2, battery=$3,
-		status = CASE WHEN status IN ('offline') THEN status ELSE $4 END,
+		status=$4,
 		last_heartbeat_at=now(), updated_at=now(), version=version+1 WHERE id=$1`,
 		vehicleID, marshal(pos), battery, status)
 	return err
@@ -175,6 +255,16 @@ func (s *Store) InsertVehicleCommand(ctx context.Context, tx pgx.Tx, vehicleID, 
 	return id, err
 }
 
+// SetVehicleCommandState 指令三态落库（issued→acked/failed，VEH-007 判据 1）。
+func (s *Store) SetVehicleCommandState(ctx context.Context, commandID, state, errMsg string) error {
+	if commandID == "" {
+		return nil
+	}
+	_, err := s.PG.Exec(ctx, `UPDATE rcs.vehicle_command SET state=$2, error=NULLIF($3,''), finished_at=now()
+		WHERE id=$1`, commandID, state, errMsg)
+	return err
+}
+
 func nullableInt(v int) any {
 	if v <= 0 {
 		return nil
@@ -193,17 +283,17 @@ func timePtr(t time.Time) *time.Time { return &t }
 
 // Candidate 是派单候选（宿主已做硬约束过滤，algorithm-contracts 3.1）。
 type Candidate struct {
-	VehicleID  string
-	Code       string
-	TypeCode   string
-	Status     string
-	Battery    int
-	Position   Position
-	Token      string
-	QueueLen   int
-	IdleSince  time.Time
+	VehicleID   string
+	Code        string
+	TypeCode    string
+	Status      string
+	Battery     int
+	Position    Position
+	Token       string
+	QueueLen    int
+	IdleSince   time.Time
 	LiftCapable bool
-	Actions    []string
+	Actions     []string
 }
 
 func (s *Store) DispatchCandidates(ctx context.Context, mapID, machineType, token string, requiredActions []string, limit int) ([]Candidate, error) {

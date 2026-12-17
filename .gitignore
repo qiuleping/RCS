@@ -19,3 +19,6 @@ web/.vite/
 .idea/
 .vscode/
 *.log
+
+# Redis 本地快照
+*.rdb

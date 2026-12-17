@@ -115,8 +115,10 @@ func VerifyPassword(stored, password string) bool {
 func HashPassword(password string) string {
 	salt := make([]byte, 12)
 	_, _ = rand.Read(salt)
-	sum := pbkdf2SHA256([]byte(password), salt, 120000, 32)
-	return fmt.Sprintf("sha256$%s$%s", string(salt), hex.EncodeToString(sum))
+	// 盐必须以可打印且不含分隔符的编码写入，否则随机字节命中 '$' 会破坏三段式哈希格式（概率约 5%）。
+	saltStr := b64.EncodeToString(salt)
+	sum := pbkdf2SHA256([]byte(password), []byte(saltStr), 120000, 32)
+	return fmt.Sprintf("sha256$%s$%s", saltStr, hex.EncodeToString(sum))
 }
 
 func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {

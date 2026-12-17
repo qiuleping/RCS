@@ -61,3 +61,49 @@ func TestValidateGraphBlocking(t *testing.T) {
 		t.Errorf("扫描统计不一致: %+v", res.Stats)
 	}
 }
+
+// TestValidateGraphBidirectionalReachable 回归 D-01：双向边必须双向可达，不得误报 E02。
+func TestValidateGraphBidirectionalReachable(t *testing.T) {
+	g := &space.Graph{
+		Floors: []space.Floor{{FloorID: 2, Name: "2F"}},
+		Stations: []space.Station{
+			{StationID: "H", FloorID: 2, Type: "elevator_hall", ElevatorID: "EL-1", X: 0, Y: 0},
+			{StationID: "S", FloorID: 2, Type: "work", X: 10, Y: 0},
+		},
+		Edges:     []space.Edge{{EdgeID: "E1", FromStation: "S", ToStation: "H", Direction: "bidirectional", LengthM: 10, CostWeight: 1}},
+		Locations: []space.Location{{LocationID: "L1", StationID: "S", FloorID: 2, Status: "free"}},
+		Areas:     []space.Area{{AreaID: "A1", FloorID: 2, Capacity: 10}},
+		Elevators: []space.Elevator{{ID: "EL-1", Code: "EL-1", ServedFloors: []int{2}}},
+	}
+	res := ValidateGraph(g)
+	if hasCode(res.Blocking, "MAP-E02") || hasCode(res.Blocking, "MAP-E08") {
+		t.Fatalf("双向边被误判为不可达: %+v", res.Blocking)
+	}
+	if len(res.Blocking) != 0 {
+		t.Fatalf("期望无阻断，实际: %+v", res.Blocking)
+	}
+}
+
+// TestValidateGraphUnusedStationW08 覆盖 MAP-W08（未使用站点）编码。
+func TestValidateGraphUnusedStationW08(t *testing.T) {
+	g := &space.Graph{
+		Floors: []space.Floor{{FloorID: 1, Name: "1F"}},
+		Stations: []space.Station{
+			{StationID: "S1", FloorID: 1, Type: "work", X: 0, Y: 0},
+			{StationID: "S2", FloorID: 1, Type: "work", X: 10, Y: 0},
+			{StationID: "S3", FloorID: 1, Type: "work", X: 20, Y: 0},
+		},
+		Edges: []space.Edge{
+			{EdgeID: "E1", FromStation: "S1", ToStation: "S2", Direction: "bidirectional", LengthM: 10, CostWeight: 1},
+			{EdgeID: "E2", FromStation: "S2", ToStation: "S3", Direction: "bidirectional", LengthM: 10, CostWeight: 1},
+		},
+		Locations: []space.Location{{LocationID: "L1", StationID: "S1", FloorID: 1, Status: "free"}},
+	}
+	res := ValidateGraph(g)
+	if !hasCode(res.Warnings, "MAP-W08") {
+		t.Fatalf("期望出现 MAP-W08，实际: %+v", res.Warnings)
+	}
+	if len(res.Blocking) != 0 {
+		t.Fatalf("期望无阻断，实际: %+v", res.Blocking)
+	}
+}
