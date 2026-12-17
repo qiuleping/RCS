@@ -186,7 +186,7 @@ async function saveRule () {
   }
 }
 const levelRows = computed(() => rows.value)
-const objectTypes = ['vehicle', 'elevator', 'door', 'charger', 'conveyor', 'task', 'resource', 'ext_client', 'map']
+const objectTypes = ['vehicle', 'elevator', 'door', 'charger', 'conveyor', 'task', 'ext_client']
 </script>
 
 <template>
@@ -317,6 +317,9 @@ const objectTypes = ['vehicle', 'elevator', 'door', 'charger', 'conveyor', 'task
                 <div class="field"><label>等级 level</label>
                   <select v-model="ruleEdit.level" class="select"><option v-for="l in ENUMS.alarmLevel" :key="l" :value="l">{{ l }}</option></select>
                 </div>
+                <div class="field"><label>比较符 operator</label>
+                  <select v-model="ruleEdit.operator" class="select"><option v-for="o in ['gt', 'lt', 'eq', 'absent']" :key="o" :value="o">{{ o }}</option></select>
+                </div>
                 <div class="field"><label>阈值 threshold</label><input v-model.number="ruleEdit.threshold" class="input" type="number" /></div>
                 <div class="field"><label>持续时长 (s)</label><input v-model.number="ruleEdit.durationSec" class="input" type="number" /></div>
                 <div class="field"><label>抑制窗口 (s)</label><input v-model.number="ruleEdit.suppressSec" class="input" type="number" /></div>
@@ -390,7 +393,7 @@ const objectTypes = ['vehicle', 'elevator', 'door', 'charger', 'conveyor', 'task
       </div>
 
       <template #footer>
-        <button class="btn sm" :disabled="detail.status === 'closed'" @click="askAck(detail)">一键确认</button>
+        <button class="btn sm" :disabled="detail.status !== 'active'" @click="askAck(detail)">一键确认</button>
         <button class="btn sm" :disabled="detail.status === 'closed'" @click="askSuppress(detail)">屏蔽 {{ suppressMin }}min</button>
         <button class="btn sm" @click="jumpDevice(detail)">跳转设备</button>
         <button class="btn sm danger right" :disabled="detail.status === 'closed'" @click="askClose(detail)">关闭告警</button>

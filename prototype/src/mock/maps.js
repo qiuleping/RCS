@@ -35,7 +35,9 @@ export const ENUMS = {
   alarmStatus: ['active', 'acked', 'closed', 'suppressed'],
   elevatorPhase: ['call', 'door_open', 'enter_done', 'door_close', 'arrive', 'door_open_exit', 'exit_done'],
   roadClass: ['main', 'branch'],
-  stationType: ['normal', 'location', 'charger', 'standby', 'handover', 'elevator_hall', 'elevator_inside', 'buffer', 'safe_park']
+  stationType: ['normal', 'location', 'charger', 'standby', 'handover', 'elevator_hall', 'elevator_inside', 'buffer', 'safe_park'],
+  resourceType: ['robot', 'door', 'charger', 'conveyor', 'elevator', 'location', 'station'],
+  resourceAction: ['free', 'occupied', 'lock', 'release']
 }
 
 export const CN = {
@@ -48,7 +50,7 @@ export const CN = {
   alarmStatus: { active: '未确认', acked: '已确认', closed: '已关闭', suppressed: '已屏蔽' },
   roadClass: { main: '主干道', branch: '分支线' },
   stationType: { normal: '普通站点', location: '库位站点', charger: '充电位', standby: '待命位', handover: '交接位', elevator_hall: '电梯厅', elevator_inside: '梯内停靠位', buffer: '缓存位', safe_park: '安全停靠' },
-  resourceType: { robot: '机器人', door: '自动门', charger: '充电桩', conveyor: '滚筒线', elevator: '电梯' }
+  resourceType: { robot: '机器人', door: '自动门', charger: '充电桩', conveyor: '滚筒线', elevator: '电梯', location: '库位', station: '站点' }
 }
 
 /* ---------------- 确定性随机 ---------------- */
@@ -226,6 +228,8 @@ function buildGraph (mapMeta) {
   return {
     mapId: mapMeta.id,
     mapCode: mapMeta.code,
+    version: 7,
+    draftVersion: 0,
     floors,
     areas,
     stations,

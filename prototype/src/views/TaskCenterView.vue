@@ -7,7 +7,7 @@ import Glyph from '../components/Glyph.vue'
 import { api } from '../mock/api'
 import { dataset, tasksOf, CLIENT_IDS } from '../mock/data'
 import { ENUMS, CN } from '../mock/maps'
-import { app, currentMap, fmt, fmtMs, dayStart, pushToast, cn, csvDownload } from '../store'
+import { app, currentMap, fmt, fmtMs, dayStart, pushToast, cn } from '../store'
 import { rt } from '../mock/realtime'
 
 const rows = ref([])
@@ -176,15 +176,21 @@ async function refreshDetail () {
 }
 async function exportCsv () {
   try {
-    const res = await api.listTasks({
+    // GET /tasks/export：服务端按当前筛选导出 CSV（脱敏，v1.0 上限 2000 行）
+    const res = await api.exportTasks({
       mapId: app.mapId, status: filters.value.status, priority: filters.value.priority,
-      clientId: filters.value.clientId || undefined, keyword: filters.value.keyword || undefined,
-      from: isoLocal(filters.value.from), to: isoLocal(filters.value.to), limit: 200
+      clientId: filters.value.clientId || undefined, vehicleId: filters.value.vehicleId || undefined,
+      keyword: filters.value.keyword || undefined,
+      from: isoLocal(filters.value.from), to: isoLocal(filters.value.to)
     })
-    const header = ['任务ID', '外部任务ID', '来源ClientId', '状态', '优先级', '车辆', '类型', '当前位置', '当前楼层', '创建时间', '分派时间', '完成时间', 'version']
-    const data = res.data.map(t => [t.id, t.extTaskId, t.clientId, t.status, t.priority, t.vehicleCode || '', t.type, t.currentStation || '', t.currentLayer, t.createdAt, t.dispatchedAt || '', t.finishedAt || '', t.version])
-    const n = csvDownload(`tasks_${app.mapId}_${fmt(new Date().toISOString()).replace(/[^\d]/g, '')}.csv`, [header, ...data])
-    pushToast({ kind: 'ok', title: '已导出当前筛选结果', message: `${n} 行 · 已按 NFR-019 脱敏（不含密钥）`, meta: 'GET /api/v1/tasks/export' })
+    const blob = new Blob(['\uFEFF' + res.data.csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = res.data.filename
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    pushToast({ kind: 'ok', title: '已导出当前筛选结果', message: `${res.data.rows} 行 · 已按 NFR-019 脱敏（不含密钥）`, meta: 'GET /api/v1/tasks/export' })
   } catch (e) {
     pushToast({ kind: 'err', title: '导出失败', message: e.message })
   }
@@ -343,6 +349,7 @@ const taskTypeCount = computed(() => {
                 <td class="mono">{{ t.currentLayer }}F</td>
                 <td class="ellipsis" style="max-width:220px; font-size:11px">
                   <span v-if="t.waitReason" style="color:var(--amber)">{{ t.waitReason }}</span>
+                  <span v-else-if="t.failReason" style="color:#f0a49a">{{ t.failReason }}</span>
                   <span v-else style="color:var(--text-mute)">—</span>
                 </td>
                 <td class="mono" style="font-size:11px">{{ fmt(t.createdAt) }}</td>

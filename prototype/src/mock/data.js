@@ -208,7 +208,7 @@ function buildTasks (mapMeta, vehicles, rand) {
       _createdMs: createdAt,
       actions: [
         {
-          seq: 1, type: 'load', station: fromStation.stationId, layer: fromStation.floorId,
+          seq: 1, type, station: fromStation.stationId, layer: fromStation.floorId,
           status: ['wait', 'dispatch', 'cancel'].includes(status) ? 'pending' : ['load'].includes(status) ? 'running' : status === 'failed' ? 'failed' : 'done',
           params: { IsSave: true, StationInfos: { Approach: 'front' } },
           startedAt: ['wait', 'dispatch', 'cancel'].includes(status) ? null : iso(createdAt + 12_000),
@@ -271,11 +271,11 @@ function buildAlarms (maps, vehicles, tasks, rand) {
     { level: 'error', objectType: 'task', title: '任务执行失败', detail: '取货失败: 库位无货' },
     { level: 'error', objectType: 'door', title: '自动门超时未开', detail: '开门指令 8s 未确认, 车辆已停车等待' },
     { level: 'warn', objectType: 'vehicle', title: '车辆电量低', detail: '电量低于强制充电阈值 20%' },
-    { level: 'warn', objectType: 'resource', title: '资源长时间占用', detail: '滚筒线 CV-03 占用超过 600s 未释放' },
+    { level: 'warn', objectType: 'conveyor', title: '资源长时间占用', detail: '滚筒线 CV-03 占用超过 600s 未释放' },
     { level: 'warn', objectType: 'conveyor', title: '线体响应超时', detail: '允许放货信号 5s 未返回' },
     { level: 'warn', objectType: 'task', title: '区域容量排队', detail: 'A2 区域已达容量上限, 3 个任务等待准入' },
     { level: 'info', objectType: 'vehicle', title: '车辆重连成功', detail: 'AGV-127 断连 12s 后恢复' },
-    { level: 'info', objectType: 'map', title: '地图发布完成', detail: 'WH-MAIN v7 已热切换' },
+    { level: 'info', objectType: 'ext_client', title: '地图发布回调完成', detail: 'WH-MAIN v7 热切换后外部系统状态回传成功' },
     { level: 'info', objectType: 'ext_client', title: '外部系统回调重试', detail: 'WMS-SH-01 回调第 2 次重试成功' }
   ]
   const channels = ['webhook-ops', 'webhook-wms']
@@ -286,7 +286,7 @@ function buildAlarms (maps, vehicles, tasks, rand) {
     ['error', 'conveyor', '滚筒线 CV-03', 0],
     ['error', 'task', '任务', 0],
     ['warn', 'vehicle', '车辆 AGV-221', 0],
-    ['warn', 'resource', '充电桩 CH-12', 0],
+    ['warn', 'charger', '充电桩 CH-12', 0],
     ['warn', 'task', '区域 A2', 0],
     ['info', 'ext_client', 'WMS-SH-01', 0]
   ]
@@ -368,9 +368,9 @@ export const ALARM_RULES = [
   { id: 'rule-003', code: 'battery_force', name: '电量低于强制阈值', metric: 'battery', operator: 'lt', threshold: 20, durationSec: 0, level: 'warn', suppressSec: 1800, escalateSec: null, channels: ['webhook-ops'], isEnabled: true, scope: '车型 LIFT-1500' },
   { id: 'rule-004', code: 'resource_occupied_long', name: '资源超时占用', metric: 'resource_occupied', operator: 'gt', threshold: 600, durationSec: 0, level: 'warn', suppressSec: 900, escalateSec: null, channels: ['webhook-ops'], isEnabled: true, scope: '全部资源' },
   { id: 'rule-005', code: 'task_failed', name: '任务失败', metric: 'task_failed', operator: 'eq', threshold: 1, durationSec: 0, level: 'error', suppressSec: 60, escalateSec: 600, channels: ['webhook-ops', 'webhook-wms'], isEnabled: true, scope: '全部任务' },
-  { id: 'rule-006', code: 'area_capacity_full', name: '区域容量满', metric: 'area_capacity', operator: 'gte', threshold: 100, durationSec: 15, level: 'warn', suppressSec: 600, escalateSec: null, channels: ['webhook-ops'], isEnabled: true, scope: '区域' },
+  { id: 'rule-006', code: 'area_capacity_full', name: '区域容量满', metric: 'area_capacity', operator: 'eq', threshold: 100, durationSec: 15, level: 'warn', suppressSec: 600, escalateSec: null, channels: ['webhook-ops'], isEnabled: true, scope: '区域' },
   { id: 'rule-007', code: 'elevator_fault', name: '电梯故障', metric: 'elevator_fault', operator: 'eq', threshold: 1, durationSec: 0, level: 'critical', suppressSec: 120, escalateSec: 300, channels: ['webhook-ops'], isEnabled: true, scope: '全部电梯' },
-  { id: 'rule-008', code: 'ext_callback_fail', name: '回调重试耗尽', metric: 'callback_failed', operator: 'gte', threshold: 8, durationSec: 0, level: 'error', suppressSec: 300, escalateSec: null, channels: ['webhook-wms'], isEnabled: false, scope: '外部系统' }
+  { id: 'rule-008', code: 'ext_callback_fail', name: '回调重试耗尽', metric: 'callback_failed', operator: 'eq', threshold: 8, durationSec: 0, level: 'error', suppressSec: 300, escalateSec: null, channels: ['webhook-wms'], isEnabled: false, scope: '外部系统' }
 ]
 
 /* ---------------- 地图版本 ---------------- */

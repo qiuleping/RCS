@@ -39,6 +39,11 @@ export function writeAudit (action, objectType, objectId, before, after, reason)
   return row
 }
 
+// 终态任务释放站点/路段/电梯/库位占用（EXT-003 判据 4）
+function releaseResources (t, at) {
+  ;(t.resources || []).forEach(r => { if (!r.to) r.to = at })
+}
+
 /* ---------------- 全局 ---------------- */
 export const api = {
   async profile () {
@@ -69,7 +74,7 @@ export const api = {
     if (q.status?.length) rows = rows.filter(t => q.status.includes(t.status))
     if (q.priority?.length) rows = rows.filter(t => q.priority.includes(t.priority))
     if (q.clientId) rows = rows.filter(t => t.clientId === q.clientId)
-    if (q.vehicleId) rows = rows.filter(t => t.vehicleCode === q.vehicleId)
+    if (q.vehicleId) rows = rows.filter(t => t.vehicleId === q.vehicleId || t.vehicleCode === q.vehicleId)
     if (q.areaId) rows = rows.filter(t => (t.currentStation || '').startsWith(q.areaId))
     if (q.sceneId) rows = rows.filter(t => t.sceneId === q.sceneId)
     if (q.from) rows = rows.filter(t => t.createdAt >= q.from)
@@ -85,7 +90,7 @@ export const api = {
       id: t.id, extTaskId: t.extTaskId, clientId: t.clientId, status: t.status,
       priority: t.priority, vehicleId: t.vehicleId, vehicleCode: t.vehicleCode,
       mapId: t.mapId, sceneId: t.sceneId, currentStation: t.currentStation,
-      currentLayer: t.currentLayer, waitReason: t.waitReason, type: t.type,
+      currentLayer: t.currentLayer, waitReason: t.waitReason, failReason: t.failReason, type: t.type,
       createdAt: t.createdAt, dispatchedAt: t.dispatchedAt, finishedAt: t.finishedAt,
       version: t.version
     })), {
@@ -102,6 +107,33 @@ export const api = {
     return ok(clone(t))
   },
 
+  // GET /tasks/export：返回当前筛选结果（CSV，UTF-8 BOM），字段与契约一致且脱敏
+  async exportTasks (q = {}) {
+    await wait(160)
+    const limit = 2000
+    let rows = tasksOf(q.mapId || 'm1')
+    if (q.status?.length) rows = rows.filter(t => q.status.includes(t.status))
+    if (q.priority?.length) rows = rows.filter(t => q.priority.includes(t.priority))
+    if (q.clientId) rows = rows.filter(t => t.clientId === q.clientId)
+    if (q.vehicleId) rows = rows.filter(t => t.vehicleId === q.vehicleId || t.vehicleCode === q.vehicleId)
+    if (q.keyword) {
+      const k = q.keyword.trim().toLowerCase()
+      rows = rows.filter(t => t.id.toLowerCase().includes(k) || t.extTaskId.toLowerCase().includes(k))
+    }
+    if (q.from) rows = rows.filter(t => t.createdAt >= q.from)
+    if (q.to) rows = rows.filter(t => t.createdAt <= q.to)
+    rows = rows.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit)
+    const header = ['taskId', 'extTaskId', 'clientId', 'status', 'priority', 'vehicleId', 'vehicleCode',
+      'mapId', 'type', 'currentStation', 'createdAt', 'dispatchedAt', 'finishedAt']
+    const csv = [header, ...rows.map(t => [t.id, t.extTaskId, t.clientId, t.status, t.priority, t.vehicleId || '',
+      t.vehicleCode || '', t.mapId, t.type, t.currentStation || '', t.createdAt, t.dispatchedAt || '', t.finishedAt || ''])]
+      .map(r => r.map(cell => {
+        const s = cell == null ? '' : String(cell)
+        return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+      }).join(',')).join('\r\n')
+    return ok({ filename: `rcs-tasks-${q.mapId || 'm1'}.csv`, csv, rows: rows.length })
+  },
+
   async cancelTask (id, reason) {
     await wait(180)
     const t = tasksById.get(id)
@@ -111,6 +143,7 @@ export const api = {
     t.status = 'cancel'
     t.statusSeq += 1
     t.finishedAt = nowIso()
+    releaseResources(t, t.finishedAt)
     t.timeline.push({ seq: t.statusSeq, from: before, to: 'cancel', source: 'manual', operator: OPERATOR, at: t.finishedAt, reason })
     writeAudit('task.cancel', 'task', t.extTaskId, { status: before }, { status: 'cancel' }, reason)
     notify('task', { id: t.id, status: t.status })
@@ -139,6 +172,7 @@ export const api = {
     const before = t.status
     t.status = 'finished_manual'
     t.finishedAt = nowIso()
+    releaseResources(t, t.finishedAt)
     t.timeline.push({ seq: ++t.statusSeq, from: before, to: 'finished_manual', source: 'manual', operator: OPERATOR, at: t.finishedAt, reason })
     writeAudit('task.manual_finish', 'task', t.extTaskId, { status: before }, { status: 'finished_manual' }, reason)
     notify('task', { id: t.id, status: t.status })
@@ -286,14 +320,19 @@ export const api = {
 
   async getMapGraph (mapId) {
     await wait(90)
-    const g = drafts.get(mapId)
-    return ok(clone(g || getGraph(mapId)))
+    const g = drafts.get(mapId) || getGraph(mapId)
+    return ok(clone(g))
   },
 
   async saveMapDraft (mapId, graph) {
     await wait(240)
-    drafts.set(mapId, clone(graph))
-    return ok({ mapId, draftVersion: (graph.draftVersion || 0) + 1, savedAt: nowIso(), savedBy: OPERATOR })
+    const prev = drafts.get(mapId) || getGraph(mapId)
+    const nextVersion = (prev.draftVersion || 0) + 1
+    const next = clone(graph)
+    next.version = prev.version || 7
+    next.draftVersion = nextVersion
+    drafts.set(mapId, next)
+    return ok({ mapId, draftVersion: nextVersion, savedAt: nowIso(), savedBy: OPERATOR })
   },
 
   async validateMap (mapId, graph) {
@@ -349,6 +388,70 @@ export const api = {
   async mapStats (mapId) {
     const g = getGraph(mapId)
     return ok(g.stats)
+  },
+
+  /* ---------------- 区域 / 电梯 / 资源 ---------------- */
+  async listAreas (mapId) {
+    await wait(60)
+    const g = drafts.get(mapId) || getGraph(mapId)
+    const rows = g.areas.map(a => ({
+      ...clone(a),
+      vehiclesInArea: dataset.vehicles.filter(v => v.mapId === mapId && v.position.floorId === a.floorId && v.position.areaId === a.areaId).length,
+      clearingProgress: a.state === 'clearing' ? 60 : 0
+    }))
+    return ok(rows)
+  },
+
+  async listElevators (mapId) {
+    await wait(50)
+    const g = drafts.get(mapId) || getGraph(mapId)
+    return ok(clone(g.elevators))
+  },
+
+  async listResources (mapId) {
+    await wait(60)
+    return ok(dataset.resources.filter(r => r.mapId === mapId))
+  },
+
+  // POST /areas/{id}/state：5 状态机 + 二次确认 + 审计；locking 清场完成后自动转 locked
+  async setAreaState (mapId, areaId, state, reason) {
+    await wait(160)
+    if (!ENUMS.areaState.includes(state)) return fail('RCS-1001', `state 取值非法: ${state}`)
+    const g = drafts.get(mapId) || getGraph(mapId)
+    const area = g.areas.find(a => a.areaId === areaId)
+    if (!area) return fail('RCS-3001', '区域不存在')
+    const vehiclesInArea = dataset.vehicles.filter(v => v.mapId === mapId && v.position.floorId === area.floorId && v.position.areaId === areaId).length
+    const before = area.state
+    area.state = state
+    area.stateReason = reason || null
+    area.stateChangedBy = OPERATOR
+    area.stateChangedAt = nowIso()
+    writeAudit('area.state', 'area', areaId, { state: before }, { state }, reason)
+    notify('area.state', { areaId, state, vehiclesInArea })
+    if (state === 'locking') {
+      setTimeout(() => {
+        if (area.state !== 'locking') return
+        area.state = 'locked'
+        area.stateChangedAt = nowIso()
+        notify('area.state', { areaId, state: 'locked', vehiclesInArea: 0 })
+      }, 3000)
+    }
+    return ok({ areaId, state, vehiclesInArea, clearingProgress: 0 })
+  },
+
+  // POST /elevators/{id}/manual：手动呼梯 / 确认楼层 / 手动放行（审计 + 七阶段推进）
+  async manualElevator (id, action, mapId) {
+    await wait(180)
+    if (!['call', 'confirm_floor', 'release'].includes(action)) return fail('RCS-1001', `不支持的电梯人工动作: ${action}`)
+    const g = drafts.get(mapId) || getGraph(mapId)
+    const ev = g.elevators.find(e => e.id === id)
+    if (!ev) return fail('RCS-3001', '电梯不存在')
+    if (action === 'call') { ev.phase = 'call'; ev.state = 'running' }
+    if (action === 'confirm_floor') { ev.phase = 'arrive'; ev.state = 'door_open'; ev.doorState = 'open' }
+    if (action === 'release') { ev.phase = 'door_open_exit'; ev.state = 'door_open'; ev.doorState = 'open' }
+    writeAudit('elevator.manual', 'elevator', ev.code, null, { action, phase: ev.phase }, '监控视图人工介入')
+    notify('elevator.state', { elevatorId: ev.id, state: ev.state, doorState: ev.doorState, direction: ev.direction, currentFloor: ev.currentFloor, phase: ev.phase })
+    return ok(clone(ev))
   }
 }
 

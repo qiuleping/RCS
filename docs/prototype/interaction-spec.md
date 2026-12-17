@@ -3,11 +3,12 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档编号 | RCS-PROTO-001 |
-| 版本 | v1.0（原型稿，随需求评审同步） |
+| 版本 | v1.1（原型与契约对齐复核，见 `docs/prototype/alignment-report.md`） |
 | 日期 | 2026-12-17 |
-| 上游依据 | 需求文档 RCS-SRS-001（v1.0 锁定 116 条，`handoff/requirements.md`）、范围基线 RCS-SCOPE-001（`handoff/scope-baseline.md`）、系统架构 RCS-ARC-001（`handoff/architecture.md`）、接口契约 RCS-API-001（`handoff/api-contract.md`）、数据模型 RCS-DATA-001（`handoff/data-model.md`） |
+| 上游依据 | 需求文档 RCS-SRS-001（v1.0 锁定 116 条，`handoff/requirements.md`）、范围基线 RCS-SCOPE-001（`handoff/scope-baseline.md`）、系统架构 RCS-ARC-001（`handoff/architecture.md`）、接口契约 RCS-API-001（`handoff/api-contract.md`）、数据模型 RCS-DATA-001（`handoff/data-model.md`）、算法契约 v1.1 |
 | 技术约束 | 前端 Vue 3 + Vite；原型以 Canvas 2D 渲染 500 车 |
 | 原型位置 | `prototype/`（可运行，见第 1 章） |
+| 对齐复核 | 2026-12-17 完成 5 大范围核查，原型侧差异已全部修正；契约侧/实现侧待办见第 11 章与对齐报告 |
 | 效力 | 页面字段、状态、交互路径以接口契约第 4/6/8 章为准；原型与契约冲突时以契约为准并回改原型 |
 
 ---
@@ -48,7 +49,7 @@ npm run preview    # http://localhost:5274
 | # | 页面 | 路由 | 页面职责 | 覆盖需求 |
 | --- | --- | --- | --- | --- |
 | 0 | 全局框架 | 所有页面 | 现场/地图/场景/楼层切换、全局搜索、实时连接状态、告警角标、角色导航 | UI-001、SYS-005 |
-| 1 | 实时监控 | `#/monitor` | 500 车同屏、图层、车辆/任务/资源详情抽屉、区域状态与电梯状态、拥堵可视化 | UI-002、UI-011、FLR-006、ARE-004、SCH-003 |
+| 1 | 实时监控 | `#/monitor` | 500 车同屏、图层、车辆/电梯（资源）详情抽屉、区域 5 态与电梯状态、拥堵可视化 | UI-002、UI-011、FLR-006、ARE-004、SCH-003 |
 | 2 | 任务中心 | `#/tasks` | 8 状态筛选、keyset 分页、任务详情四段（概要/动作/时间线/资源）、取消/调优先级/人工完成、导出 | UI-003、EXT-003/005、SCH-007、FLR-007、SCN-003 |
 | 3 | 地图编辑 | `#/map-editor` | 编辑态隔离、建图工具、撤销/重做、批量属性、八类静态校验、发布/回滚、受影响清单 | UI-006、MAP-003/004/005/006/009 |
 | 4 | 告警中心 | `#/alarms` | 实时告警提示、等级/状态筛选、确认/关闭/屏蔽、规则分级、通知记录与重发、导出 | UI-007、NET-003/004/005 |
@@ -113,8 +114,8 @@ npm run preview    # http://localhost:5274
 | --- | --- | --- | --- |
 | M1 | 点击车辆 → 右侧抽屉 | 无状态变更；抽屉内每 0.9s 刷新快照 | WS `vehicle.position/status`；`GET /vehicles/{id}` |
 | M2 | 抽屉 → 暂停 → 二次确认（可填原因） | `issued` → `acked` 或 `failed`（1.1s 后回执）；离线车辆按钮禁用 | `POST /vehicles/{id}/control {command, params, confirm:true}` → WS `vehicle.command`（VEH-007） |
-| M3 | 区域卡片 → 封锁 | `normal → locking`（≤3s 生效）→ 清场完成 `locked`；恢复 → `normal`；写审计 | `POST /areas/{id}/state {state, reason, confirm:true}`；WS `area.state` |
-| M4 | 电梯卡片 → 抽屉 → 手动呼梯/确认楼层/手动放行 | `phase` 前进；时间线写 `source=manual`；写审计 | `POST /elevators/{id}/manual`（FLR-007） |
+| M3 | 区域卡片 → 封锁 | `normal → locking`（≤3s 生效，清场完成自动 `locked`）；恢复 → `normal`；写审计 | `POST /areas/{id}/state {state, reason, confirm:true}` → `{state, vehiclesInArea, clearingProgress}`；WS `area.state` |
+| M4 | 电梯卡片 → 抽屉 → 手动呼梯/确认楼层/手动放行 | `phase` 前进（call/arrive/door_open_exit）；时间线写 `source=manual`；写审计 | `POST /elevators/{id}/manual {action: call/confirm_floor/release}`（FLR-007） |
 | M5 | 图层复选框 | 仅影响渲染；关闭后不分配渲染资源（判据 2） | 无 |
 | M6 | 顶部连接胶囊 → 模拟断线 | `ws → offline`（停止增量）→ 4.5s 后 `ws` 续传，Toast 显示追平条数 | `degraded`；`resume {lastEventId}`；追不上则 `snapshot`（UI-011 判据 1/2） |
 | M7 | 顶部连接胶囊 → 降级轮询 | `ws → polling`，3s 轮询并显示“降级轮询”标识 | `GET /realtime/snapshot?since={lastEventId}` |
@@ -144,7 +145,7 @@ npm run preview    # http://localhost:5274
 | 创建/完成时间 | `createdAt`、`finishedAt` | 统一 Asia/Shanghai，毫秒 |
 | ver | `version` | 乐观锁版本，用于并发提示 |
 
-**筛选**：`status[]`（8 多选，带即时计数）、`priority[]`、`clientId`、`vehicleId`、`keyword`、`from/to`（必填，默认近 7 天）、`limit`。
+**筛选**：`status[]`（8 多选，带即时计数）、`priority[]`、`clientId`、`vehicleId`（车辆 ID 或现场编码，如 `AGV-007`）、`keyword`、`from/to`（必填，默认近 7 天）、`limit`。
 **分页**：keyset（cursor + hasMore），`total` 为约数（`totalExact=false`）；列表底部“加载下一页”。
 **空态/错误态**：无结果展示空态说明；接口错误展示 `code + traceId` Toast。
 
@@ -167,7 +168,7 @@ npm run preview    # http://localhost:5274
 | 取消任务 | 仅 `wait` | `status=cancel`，`statusSeq+1`，写时间线、终态反馈、释放站点/路段/电梯/库位 | `RCS-3002`（非 wait，附当前状态）；`RCS-3001` 不存在 |
 | 调整优先级 | 仅 `wait` | 队列按新值重排；`none` 不再分派但仍为 `wait`；前后值写时间线 | `RCS-3002` |
 | 人工强制完成 | `dispatch/load/unload` | `status=finished_manual`，写人工介入节点与审计 | `RCS-3002` |
-| 导出 | 任意筛选 | CSV（UTF-8 BOM），当前筛选结果，脱敏 | — |
+| 导出 | 任意筛选 | CSV（UTF-8 BOM），当前筛选结果，脱敏 | `GET /tasks/export`（服务端按同一筛选导出，v1.0 上限 2000 行） |
 
 - 三个按钮始终可见；不可执行时置灰 + `title` 原因 + 底部原因行（UI-003 判据 3）。
 - 终态（finished/finished_manual/failed/cancel）不可再变更（SCH-007）。
@@ -239,7 +240,7 @@ npm run preview    # http://localhost:5274
 - **严重告警横幅**：存在 active 且 critical 时置顶常显（脉动），提供“立即处理”，普通用户不可关闭（NET-004）。
 - **统计条**：未确认、严重、已确认、已屏蔽、启用规则数、等级图例。
 - **列表**：等级、告警标题+详情、对象类型/ID、状态、次数、最近发生、处理人；默认按 `lastAt desc`。
-- **筛选**：等级 4 多选、状态 4 多选、对象类型、关键字、时间范围；支持重置。
+- **筛选**：等级 4 多选、状态 4 多选、对象类型（`vehicle/elevator/door/charger/conveyor/task/ext_client`，取自 data-model `alarm.object_type`）、关键字、时间范围；支持重置。
 - **规则面板**：规则名/指标/比较符/阈值/持续时长/抑制窗口/等级/渠道/启停；点击行内编辑，保存立即生效并校验字段（`RCS-7001`）。
 
 ### 7.2 交互路径
@@ -256,6 +257,7 @@ npm run preview    # http://localhost:5274
 
 **升级**：规则 `escalateSec` 到达后通知更高层级接收人，`alarm_event(action=escalate)`（NET-005）。
 **抑制到期**：自动失效，期间原始事件保留。
+**契约缺口**：A4/A5 使用的 `POST /alarms/{id}/suppress`、`POST /alarms/{id}/notify` 未列入 api-contract 4.1（实现侧已提供）；原型按需求 UI-007/NET-005 保留，已在 alignment-report 契约侧待办登记，不擅自改契约。
 
 ---
 
@@ -314,16 +316,23 @@ npm run preview    # http://localhost:5274
 
 ## 11. 与契约的对齐及已知偏差
 
-| 项 | 契约 | 原型 | 处理 |
+> 完整差异表（页面元素 → 契约字段/枚举 → 现状 → 处置 → 责任方）见 [alignment-report.md](alignment-report.md)。本节只保留结论级摘要。
+
+| 项 | 契约 | 原型（v1.1 复核后） | 处置/责任方 |
 | --- | --- | --- | --- |
-| 响应信封 | `{code, message, traceId, data, page}` | 一致（Mock 返回同结构） | 后续用 `bff-v1.yaml` 生成客户端替换 `src/mock/api.js` |
-| 任务分页 | keyset，`total` 约数 | 一致（cursor 为页偏移的模拟） | 后端接入后改为真实 cursor |
-| 实时通道 | WSS `subscribe/resume/degraded/snapshot` | 一致（定时器模拟） | 接入 `rcs-rt` 后替换 `src/mock/realtime.js` |
-| 地图发布 | 阻断 `409 RCS-3003`；警告需 force | 一致 | — |
-| 区域封锁 | 5 状态、≤3s 生效、清场进度 | 状态与配色一致；清场进度为静态值 | 接入 `GET /areas/{id}/vehicles` 后可展示实时进度 |
-| 告警通知 | 渠道可配、失败可重发 | 一致（webhook-ops/wms 两类） | — |
-| 500 车/10 万任务 | NFR 指标 | 仅渲染与分页路径验证 | 性能以压测报告为准，不以此原型判定 |
-| 未覆盖页面 | 车辆/资源/设置/审计/联调 | 导航禁用 | 归后续迭代或他人交付 |
+| 响应信封 | `{code, message, traceId, data, page}` | 一致；分页接口 `page` 位于信封顶层 | 契约 4.2.1 把 `page` 嵌在 `data` 示例内，与 2.2 冲突，契约侧待统一 |
+| 任务分页/导出 | keyset、`total` 约数、`GET /tasks/export` | 一致；导出改走 `exportTasks`（服务端 CSV） | 原型已修正 |
+| 任务列表字段 | 4.2.1 示例缺 `failReason` | 已补 `failReason` 并展示失败原因 | 契约侧待补示例字段 |
+| 实时通道 | `type=subscribe{topics,mapId,floorIds,lastEventId}`、`event{topic,data}`、resume/batch/degraded | 原型模拟 `ws/polling/offline` 三态与事件流；订阅帧/事件封包为简化模拟 | 实现侧与契约不一致（见报告 I-01/I-02）；原型模拟器不接真实 WS |
+| 车辆控制 | `command ∈ pause/resume/cancel_task/to_standby/to_charge/manual/auto`、响应含 `timeoutMs` | 一致（7 指令、issued→acked/failed、timeoutMs=5000） | 实现侧指令集与响应不一致（I-03） |
+| 地图发布 | 阻断 `409 RCS-3003`；警告需 force | 一致；发布结果含 `affected` 明细扩展 | 契约侧待定义 warnings 未确认错误码与 affected 明细结构 |
+| 区域封锁 | 5 状态、`state/reason/confirm`、响应含 `vehiclesInArea/clearingProgress` | 一致；`locking` 3s 后自动 `locked` | 实现侧要求 body 带 `mapId`（I-06） |
+| 电梯人工介入 | “手动呼梯/放行/确认楼层”，body 未定义 | 原型用 `{action: call/confirm_floor/release}` | 契约侧待补 body；实现侧用字段 patch（I-07） |
+| 告警对象类型 | data-model `vehicle/elevator/door/charger/conveyor/task/ext_client` | 一致（已移除 resource/map） | 原型已修正 |
+| 告警屏蔽/重发 | 状态含 `suppressed`、NET-005 要求屏蔽 | 原型保留 suppress/notify | 契约侧待补两个路由（C-02） |
+| 枚举字典 | 10 类，含资源类型 7/资源控制动作 4；库位 locked 不对外 | `ENUMS` 已补齐 resourceType/resourceAction | 实现侧字典外泄 `locked`（I-05） |
+| 500 车/10 万任务 | NFR 指标 | 仅渲染与分页路径验证 | 性能以压测报告为准 |
+| 未覆盖页面 | 车辆/资源/设置/审计/联调 | 导航禁用；监控以车辆/电梯（资源）抽屉覆盖 UI-002 判据 3 | 归后续迭代 |
 
 ---
 
@@ -332,3 +341,4 @@ npm run preview    # http://localhost:5274
 | 版本 | 日期 | 变更人 | 变更内容 |
 | --- | --- | --- | --- |
 | v1.0 | 2026-12-17 | 产品原型工程师 | 首版：4 个核心页面原型与交互说明，字段/状态/接口对齐 api-contract v1.0；覆盖编辑态隔离、校验发布回滚、实时通道降级、危险操作留痕 |
+| v1.1 | 2026-12-17 | 产品原型工程师 | 原型与契约对齐复核：修正任务 failReason/vehicleId/导出端点、告警对象类型与规则比较符、区域/电梯写接口、地图草稿版本乐观锁、资源枚举；新增对齐报告与契约/实现待办 |

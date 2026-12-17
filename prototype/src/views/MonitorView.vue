@@ -8,7 +8,7 @@ import StatusPill from '../components/StatusPill.vue'
 import Glyph from '../components/Glyph.vue'
 import { getGraph, CN, VEHICLE_TYPES, ENUMS } from '../mock/maps'
 import { dataset, vehiclesById, tasksById, overview, iso, nowIso, OPERATOR } from '../mock/data'
-import { api, writeAudit } from '../mock/api'
+import { api } from '../mock/api'
 import { rt, recentEvents } from '../mock/realtime'
 import { app, currentMap, floors, fmt, ago, pushToast, cn } from '../store'
 
@@ -20,6 +20,7 @@ const events = ref(recentEvents(7))
 const selectedVehicle = ref(null)
 const selectedTask = ref(null)
 const selectedElevator = ref(null)
+const resources = ref([])
 const vehicleSnap = ref(null)
 const layerOpen = ref(true)
 const filterOpen = ref(false)
@@ -67,8 +68,30 @@ async function loadOverview () {
   const res = await api.overview(app.mapId)
   ov.value = res.data
 }
+// GET /areas、GET /elevators：以运行时状态覆盖地图图数据中的区域/电梯
+async function loadRuntime () {
+  try {
+    const [a, e, r] = await Promise.all([
+      api.listAreas(app.mapId), api.listElevators(app.mapId), api.listResources(app.mapId)
+    ])
+    const g = graph.value
+    ;(a.data || []).forEach(row => {
+      const cur = g.areas.find(x => x.areaId === row.areaId && x.floorId === row.floorId)
+      if (cur) Object.assign(cur, row)
+    })
+    ;(e.data || []).forEach(row => {
+      const cur = g.elevators.find(x => x.id === row.id)
+      if (cur) Object.assign(cur, row)
+    })
+    resources.value = r.data || []
+    areaRev.value++
+  } catch (e) {
+    pushToast({ kind: 'err', title: '区域/电梯状态加载失败', message: e.message, meta: e.code })
+  }
+}
+watch(() => app.mapId, () => { loadOverview(); loadRuntime() })
 onMounted(async () => {
-  await loadOverview()
+  await Promise.all([loadOverview(), loadRuntime()])
   snapshotTimer = setInterval(() => {
     if (selectedVehicle.value) {
       const v = vehiclesById.get(selectedVehicle.value.id)
@@ -165,13 +188,20 @@ async function setAreaState (area, state) {
     text: `将 ${area.floorId}F ${area.name} 置为「${cn('areaState', state)}」。封锁 ≤3 秒生效，新任务不再进入；变更将记录操作人、原因与时间并写审计（ARE-004 / NFR-018）。`,
     confirmText: '确认变更',
     action: async () => {
-      area.state = state
-      area.stateChangedBy = OPERATOR
-      area.stateChangedAt = nowIso()
-      areaRev.value++
-      writeAudit('area.lock', 'area', area.areaId, { state: 'normal' }, { state }, '监控视图操作')
-      confirm.value.open = false
-      pushToast({ kind: 'ok', title: '区域状态已生效', message: `${area.areaId} → ${cn('areaState', state)}`, meta: 'audit_log 已写入 · 前端订阅 area.state' })
+      busy.value = true
+      try {
+        const res = await api.setAreaState(app.mapId, area.areaId, state, '监控视图操作')
+        Object.assign(area, { state: res.data.state, stateChangedBy: OPERATOR, stateChangedAt: nowIso() })
+        areaRev.value++
+        confirm.value.open = false
+        pushToast({
+          kind: 'ok', title: '区域状态已生效',
+          message: `${area.areaId} → ${cn('areaState', res.data.state)} · 区内 ${res.data.vehiclesInArea} 台 · 清场 ${res.data.clearingProgress}%`,
+          meta: 'POST /areas/{id}/state · audit_log · WS area.state'
+        })
+      } catch (e) {
+        pushToast({ kind: 'err', title: '区域状态变更失败', message: e.message, meta: e.code })
+      } finally { busy.value = false }
     }
   }
 }
@@ -182,11 +212,16 @@ function manualElevator (ev, action) {
     open: true, kind: 'warn', title: `人工介入 · ${ev.code}`,
     text: `执行「${action === 'call' ? '手动呼梯' : action === 'confirm_floor' ? '确认楼层' : '手动放行'}」，操作二次确认并写审计；介入节点将出现在任务时间线与电梯行程七阶段记录中（FLR-007）。`,
     confirmText: '执行',
-    action: () => {
-      ev.phase = action === 'call' ? 'call' : action === 'confirm_floor' ? 'arrive' : 'door_open_exit'
-      writeAudit('elevator.manual', 'elevator', ev.code, null, { action }, '监控视图人工介入')
-      confirm.value.open = false
-      pushToast({ kind: 'ok', title: '人工介入已下发', message: `${ev.code} · ${action}`, meta: 'task_event.source=manual' })
+    action: async () => {
+      busy.value = true
+      try {
+        const res = await api.manualElevator(ev.id, action, app.mapId)
+        Object.assign(ev, res.data)
+        confirm.value.open = false
+        pushToast({ kind: 'ok', title: '人工介入已下发', message: `${ev.code} · phase=${res.data.phase} · door=${res.data.doorState}`, meta: 'POST /elevators/{id}/manual · source=manual' })
+      } catch (e) {
+        pushToast({ kind: 'err', title: '电梯人工介入失败', message: e.message, meta: e.code })
+      } finally { busy.value = false }
     }
   }
 }

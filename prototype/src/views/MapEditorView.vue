@@ -369,6 +369,10 @@ function openPublish () {
   publishDialog.value = true
 }
 async function doPublish () {
+  if (warningCount.value && !forcePublish.value) {
+    pushToast({ kind: 'warn', title: '存在警告项，需逐条确认', message: `请勾选“已逐条确认 ${warningCount.value} 条警告”后发布（force=true）` })
+    return
+  }
   publishing.value = true
   try {
     const res = await api.publishMap(app.mapId, { versionNote: versionNote.value, force: forcePublish.value, graph: draft.value })
@@ -403,6 +407,7 @@ function askRollback (v) {
 }
 async function saveDraft () {
   const res = await api.saveMapDraft(app.mapId, draft.value)
+  draft.value.draftVersion = res.data.draftVersion
   draftVersion.value = res.data.draftVersion
   savedJson.value = JSON.stringify(draft.value)
   pushToast({ kind: 'ok', title: '草稿已保存', message: `draftVersion=${res.data.draftVersion} · 运行版本 v${currentVersion.value} 不受影响`, meta: 'PUT /maps/{id}/graph（乐观锁）' })
