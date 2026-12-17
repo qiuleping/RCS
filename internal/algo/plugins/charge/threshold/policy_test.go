@@ -165,6 +165,44 @@ func TestLowBatteryUnreachable(t *testing.T) {
 	}
 }
 
+func TestOpportunityQueueAlwaysInterruptible(t *testing.T) {
+	// ALG-002：AllowInterrupt=false 只约束“正在充电”的可中断性；
+	// 排队车辆尚未开始充电，CH-3 要求 interruptible 必须为 true。
+	in := chargingInput(45,
+		charger("r-1", algo.ChargerStateCharging, algo.ChargeTypeFast, 1, 20),
+	)
+	in.Policy.AllowInterrupt = false
+	in.Params["allowInterruptOpportunity"] = false
+	out, err := New().Decide(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Action != algo.ChargeActionQueue {
+		t.Fatalf("应排队: %+v", out)
+	}
+	if !out.Interruptible {
+		t.Fatalf("排队输出必须可中断（CH-3）: %+v", out)
+	}
+	if err := algo.ValidateCharging(in, out); err != nil {
+		t.Fatalf("输出未通过校验: %v", err)
+	}
+}
+
+func TestChargingOutputValidateBounds(t *testing.T) {
+	// CH-3 / CH-8 宿主校验：不可中断仅允许 charge_now；达目标必须 wait。
+	in := chargingInput(50, charger("r-1", algo.ChargerStateCharging, algo.ChargeTypeFast, 0, 0))
+	bad := &algo.ChargingOutput{Action: algo.ChargeActionQueue, ChargerID: "r-1", TargetSOC: 95, Interruptible: false, Reason: "排队"}
+	if err := algo.ValidateCharging(in, bad); err == nil {
+		t.Fatal("queue + interruptible=false 应被 CH-3 拒绝")
+	}
+	done := chargingInput(96, charger("r-1", algo.ChargerStateCharging, algo.ChargeTypeFast, 0, 0))
+	done.Vehicle.Charging = true
+	full := &algo.ChargingOutput{Action: algo.ChargeActionKeep, Interruptible: true, Reason: "继续任务"}
+	if err := algo.ValidateCharging(done, full); err == nil {
+		t.Fatal("充电中已达目标仍 keep_working 应被 CH-8 拒绝")
+	}
+}
+
 func TestChargingContinueAndFinish(t *testing.T) {
 	in := chargingInput(50, charger("r-1", algo.ChargerStateCharging, algo.ChargeTypeFast, 0, 0))
 	in.Vehicle.Charging = true

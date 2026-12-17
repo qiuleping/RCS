@@ -41,6 +41,10 @@ func (a *arbiter) detectDeadlocks(out *algo.TrafficOutput) map[string]bool {
 		})
 
 		release := a.releaseFor(victim)
+		for _, l := range release {
+			// TH-9：本批次释放的锁不得再授权给任何车辆。
+			a.released[lockID(l)] = true
+		}
 		if strategy == algo.DeadlockStrategyRollback {
 			out.Rollbacks = append(out.Rollbacks, algo.Rollback{
 				VehicleID: victim,

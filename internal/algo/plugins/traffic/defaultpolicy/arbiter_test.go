@@ -227,6 +227,70 @@ func TestExpiredLeaseNotBlocking(t *testing.T) {
 	}
 }
 
+// TestReleasedLockNotRegrantedSameBatch ALG-003 / TH-9：同批次被回退释放的共享锁
+// 不得在同一批次再授权给其他车辆。
+func TestReleasedLockNotRegrantedSameBatch(t *testing.T) {
+	in := baseInput(
+		req("v-1", algo.PriorityHigh, 2000,
+			[]algo.LockRef{lock(algo.LockTypeEdge, "E-9", algo.LockModeExclusive)},
+			[]algo.LockRef{lock(algo.LockTypeEdge, "E-8", algo.LockModeShared)}),
+		req("v-2", algo.PriorityNormal, 100,
+			[]algo.LockRef{lock(algo.LockTypeEdge, "E-8", algo.LockModeShared)}, nil),
+	)
+	in.Policy.MaxWaitBeforeRollbackMs = 1000
+	in.Locks.Owners["E-9"] = []algo.LockHolder{holder("v-9", algo.LockModeExclusive)}
+	in.Locks.Owners["E-8"] = []algo.LockHolder{holder("v-1", algo.LockModeShared)}
+
+	out, err := New().Arbitrate(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Rollbacks) != 1 || out.Rollbacks[0].VehicleID != "v-1" {
+		t.Fatalf("v-1 等待超时应回退: %+v", out.Rollbacks)
+	}
+	for _, g := range out.Grants {
+		for _, l := range g.Locks {
+			if l.Key == "E-8" {
+				t.Fatalf("本批次已释放的 E-8 不得再授权: %+v", out.Grants)
+			}
+		}
+	}
+	if len(out.Denials) != 1 || out.Denials[0].VehicleID != "v-2" || out.Denials[0].Lock.Key != "E-8" {
+		t.Fatalf("v-2 应因 E-8 本批次已释放被拒: %+v", out.Denials)
+	}
+	if err := algo.ValidateTraffic(in, out); err != nil {
+		t.Fatalf("输出未通过校验: %v", err)
+	}
+}
+
+// TestLeaseCapSingleSource ALG-004：热更新参数大于 Policy 时，租约仍须满足 TH-6。
+func TestLeaseCapSingleSource(t *testing.T) {
+	in := baseInput(req("v-1", algo.PriorityNormal, 10,
+		[]algo.LockRef{lock(algo.LockTypeStation, "S-1", algo.LockModeExclusive)}, nil))
+	in.Params["maxLeaseMs"] = 30000
+	out, err := New().Arbitrate(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Grants) != 1 || out.Grants[0].LeaseMs != in.Policy.MaxLeaseMs {
+		t.Fatalf("租约应被 Policy.MaxLeaseMs=%d 截断，实际 %+v", in.Policy.MaxLeaseMs, out.Grants)
+	}
+	if err := algo.ValidateTraffic(in, out); err != nil {
+		t.Fatalf("输出未通过校验: %v", err)
+	}
+
+	in2 := baseInput(req("v-1", algo.PriorityNormal, 10,
+		[]algo.LockRef{lock(algo.LockTypeStation, "S-1", algo.LockModeExclusive)}, nil))
+	in2.Params["maxLeaseMs"] = 2000
+	out2, err := New().Arbitrate(context.Background(), in2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out2.Grants) != 1 || out2.Grants[0].LeaseMs != 2000 {
+		t.Fatalf("参数小于 Policy 时应取参数值 2000，实际 %+v", out2.Grants)
+	}
+}
+
 func assertNoDuplicateGrant(t *testing.T, out *algo.TrafficOutput) {
 	t.Helper()
 	seen := map[string]string{}

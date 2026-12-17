@@ -1,13 +1,13 @@
-# 算法交付验证记录（RCS v1.0 第 5 步，契约 v1.1 对齐）
+# 算法交付验证记录（RCS v1.0 第 5 步 + 回归修复）
 
 | 项 | 内容 |
 | --- | --- |
 | 日期 | 2026-12-17 |
 | 环境 | Linux amd64，Go 1.25.1，AMD EPYC 9Y24（单线程基准） |
 | 契约 | RCS-ALG-CT-001 **v1.1**（第 10 章裁定表、第 11 章变更记录） |
-| 源码 | `internal/algo`（契约 + 校验）、`internal/algo/plugins/{dispatch,plan,traffic,charge}` |
+| 源码 | `internal/algo`（契约 + 校验 + 宿主 + fallback）、`internal/algo/plugins/{dispatch,plan,traffic,charge}` |
 | 文档 | `docs/algo/README.md` 及四篇算法分层说明 |
-| 结论 | `go vet ./...` 0 问题；`go test ./...` 全部通过；四项基准达到契约预算 |
+| 结论 | `go vet ./...` 0 问题；`go test ./...` 全部通过；管制 P99 已回到 3ms 目标内；测试报告 ALG-001～ALG-013 全部处理 |
 
 ## 1. v1.1 裁定落实（算法侧修改）
 
@@ -19,65 +19,111 @@
 
 其余 26 项按裁定接受现有实现口径，未改代码。
 
-## 2. 静态检查
+## 2. 测试报告（RCS-ALG-TR-001）回归
+
+| 编号 | 级别 | 修复内容 | 用例 |
+| --- | --- | --- | --- |
+| ALG-001 | P1 | `search.go elevatorMoves` 增加 `ElevatorOption.ServedFloors` 过滤（非空时必须覆盖当前层与目标层）；fallback 同口径 | `电梯不服务目标楼层时跳过`、`全部电梯不服务目标楼层无解` |
+| ALG-002 | P2 | `threshold` 机会充电 `queue` 分支固定 `Interruptible=true`（CH-3） | `TestOpportunityQueueAlwaysInterruptible` |
+| ALG-003 | P2 | 仲裁器维护本批次已释放集合（死锁受害者 + 超时回退者），命中即拒绝；`ValidateTraffic` 增加 TH-9 | `TestReleasedLockNotRegrantedSameBatch`、`TestValidateTrafficRejectsReleasedLockRegrant` |
+| ALG-004 | P2 | 租约单源：`leaseCap = min(Policy.MaxLeaseMs, Params.maxLeaseMs)` | `TestLeaseCapSingleSource` |
+| ALG-005 | P2 | `defaultPlan` 重写为 4.3.1 分段 + `ElevatorChoice`，支持 halls-only/inside-only 地图、G-12/ALG-001 电梯可用性；宿主对 fallback 执行 `ValidatePlan` 与降级记录 | `TestFallbackPlanCrossFloorValid`、`TestFallbackPlanHallsOnlyMap`、`TestFallbackPlanElevatorRules`、`TestFallbackPlanSameStation`、`TestFallbackPlanBlockedEdge` |
+| ALG-006 | P2 | `defaultTraffic` 重写：shared/exclusive、容量、路口互斥、TH-8、TH-9 与插件同规则；宿主对 fallback 执行 `ValidateTraffic` | `TestFallbackTrafficRespectsHeldLocks`、`TestFallbackTrafficRollbackNotRegranted`、`TestFallbackTrafficCapacity` |
+| ALG-007 | P2 | `Registry.Get` 名称未命中返回 nil（fail-fast）；宿主对未注册/类型不符记录 `plugin_not_found`/`plugin_kind_mismatch` 降级事件 | `TestRegistryGetFailFast`、`TestHostUnknownPluginDegrades`、`TestHostKindMismatchDegrades` |
+| ALG-008 | P2 | `callWithRecover` 返回实际耗时，`OnDecision` 记录真实 `cost`（覆盖插件与 fallback） | `TestHostRecordsDecisionCost` |
+| ALG-009 | P2 | 管制分配优化：`grantSet` 内联锁授权集合、`slices.SortStableFunc` 替代反射排序、输出/锁缓冲预分配、移除中间 reasons map | `BenchmarkArbitrate2000Contenders`：2.9→1.2–1.5ms，9150→1064 allocs/op |
+| ALG-010 | P3 | `ValidatePlan` 校验 Reason Code 白名单 + `Reasons≥1`；`ValidateTraffic` 校验 Denial Reason 白名单；`ValidateCharging` 增加 CH-8 | `TestValidatePlanRejectsUnknownReasonAndEmpty`、`TestValidateTrafficRejectsUnknownDenialReason`、`TestChargingOutputValidateBounds` |
+| ALG-011 | P3 | 同站路径补 `Reasons`（契约 4.3 白名单内取 `road_class_preferred` 并写明“同站无需通行”）；校验要求 ≥1 条 | `TestFallbackPlanSameStation`、插件同站用例 |
+| ALG-012 | P3 | 说明项：未复制整图；10k 站点单层 8.76MB/op 为 A* 状态表 + 4 张索引 map 的合计，非单对象 >1MB；待架构确认 7.4 口径 | 基准复测数据见第 4 节 |
+| ALG-013 | P4 | `maxExpansions` 从 `Params()` 移除改为内部常量；补 `DenialRetryAfter` 常量与白名单；fallback 派单改用 §8 公式且只用 `Meta.Now`；`PlanInput.Budget` 落地为子超时；充电批量 50ms 由宿主逐车调用（无批量接口） | `TestFallbackDispatchFormulaAndCap`、`TestLeaseCapSingleSource`、`TestValidateTrafficRejectsUnknownDenialReason` |
+
+## 3. 静态检查与单元测试
 
 ```
 $ go vet ./...
 （无输出，退出码 0）
-```
 
-## 3. 单元测试
-
-```
 $ go test ./... -count=1
-?   	github.com/qiuleping/RCS/internal/algo	[no test files]
-ok  	github.com/qiuleping/RCS/internal/algo/plugins/charge/threshold	0.008s
-ok  	github.com/qiuleping/RCS/internal/algo/plugins/dispatch/leasttasks	0.008s
-ok  	github.com/qiuleping/RCS/internal/algo/plugins/dispatch/nearest	0.008s
-ok  	github.com/qiuleping/RCS/internal/algo/plugins/plan/hierarchical	0.008s
-ok  	github.com/qiuleping/RCS/internal/algo/plugins/traffic/defaultpolicy	0.005s
+ok  	github.com/qiuleping/RCS/internal/algo
+ok  	github.com/qiuleping/RCS/internal/algo/plugins/charge/threshold
+ok  	github.com/qiuleping/RCS/internal/algo/plugins/dispatch/leasttasks
+ok  	github.com/qiuleping/RCS/internal/algo/plugins/dispatch/nearest
+ok  	github.com/qiuleping/RCS/internal/algo/plugins/plan/hierarchical
+ok  	github.com/qiuleping/RCS/internal/algo/plugins/traffic/defaultpolicy
+ok  	github.com/qiuleping/RCS/internal/domain
+ok  	github.com/qiuleping/RCS/internal/platform/auth
+ok  	github.com/qiuleping/RCS/internal/space
+ok  	github.com/qiuleping/RCS/internal/store
 ```
 
 覆盖摘要：
 
-- 派单：10 个契约夹具 + 平局确定性 + 参数完整性，输出逐例通过 `ValidateDispatch`。
-- 路径：21 个用例，新增 G-12/G-10 专项（Elevators 为空、单梯缺失改用另一部、唯一电梯缺失、Params 无 cacheTTLSec），成功输出逐例通过 `ValidatePlan`（PH-1～PH-9）。
-- 管制：4 车环、对向单车道、路口四向、电梯容量 1、区域满、老化、超时回退、过期租约，逐例通过 `ValidateTraffic` 并断言互斥锁不重复授权。
-- 充电：13 个场景，逐例通过 `ValidateCharging`。
+- 公共契约/宿主：派单校验 6 例、Registry fail-fast、未注册/类型不符降级、决策耗时、TH-9 校验、
+  Reason 白名单与 `Reasons≥1`。
+- fallback：跨层分段（hall/inside 两种地图）、电梯缺失/不服务/故障、同站、封锁、管制 shared/exclusive/
+  容量/TH-9、派单 §8 公式与前 20 截断、充电 CH-3/CH-8。
+- 派单：10 个契约夹具 + 平局确定性 + 参数完整性。
+- 路径：25 个用例（含电梯服务楼层不覆盖、全部不覆盖、Elevators 为空、单梯缺失等），逐例通过 `ValidatePlan`。
+- 管制：4 车环、对向单车道、路口四向、电梯容量 1、区域满、老化、超时回退、过期租约、TH-9 共享锁，逐例通过 `ValidateTraffic`。
+- 充电：15 个场景（含 `AllowInterrupt=false` 排队、CH-3/CH-8 反例），逐例通过 `ValidateCharging`。
 
-## 4. 基准测试（v1.1 后复跑）
+## 4. 基准测试（回归后复跑）
 
 ```
-$ go test ./... -run '^$' -bench . -benchtime=20x
-BenchmarkDecide50Chargers-4   	      20	      7004 ns/op	    3410 B/op	       9 allocs/op
-BenchmarkDecide200Candidates-4   	    20	     99633 ns/op
-BenchmarkPlan10kSingleFloor-4   	    20	  24985858 ns/op	 8764574 B/op	     392 allocs/op
-BenchmarkPlanThreeFloors-4      	    20	  14710836 ns/op	 5427667 B/op	     274 allocs/op
-BenchmarkArbitrate2000Contenders-4    20	   2277135 ns/op	 2184520 B/op	    9149 allocs/op
+$ go test ./internal/algo/plugins/... -run '^$' -bench . -benchtime=20x
+BenchmarkDecide50Chargers-4           20     7433 ns/op     3394 B/op       9 allocs/op
+BenchmarkDecide200Candidates-4        20   100990 ns/op
+BenchmarkPlan10kSingleFloor-4         20 26263861 ns/op  8764496 B/op     391 allocs/op
+BenchmarkPlanThreeFloors-4            20 14842429 ns/op  5427825 B/op     276 allocs/op
+BenchmarkArbitrate2000Contenders-4    20  1459749 ns/op  1228912 B/op    1064 allocs/op
 ```
 
 | 指标 | 实测 | 契约预算 | 判定 |
 | --- | --- | --- | --- |
-| 派单 200 候选 | 0.100 ms | P99 ≤5ms / 硬超时 20ms | 通过 |
-| 路径 10k 站点单层 | 25.0 ms | P99 ≤40ms / 硬超时 250ms | 通过 |
-| 路径跨 3 层（3×3600 站点、双梯） | 14.7 ms | P99 ≤150ms | 通过 |
-| 管制 2000 竞争者 | 2.28 ms | P99 ≤3ms / 硬超时 10ms | 通过（多次运行 2.3–3.3ms） |
+| 派单 200 候选 | 0.101 ms | P99 ≤5ms / 硬超时 20ms | 通过 |
+| 路径 10k 站点单层 | 26.3 ms | P99 ≤40ms / 硬超时 250ms | 通过 |
+| 路径跨 3 层（3×3600 站点、双梯） | 14.8 ms | P99 ≤150ms | 通过 |
+| 管制 2000 竞争者 | 1.46 ms（均值） | P99 ≤3ms / 硬超时 10ms | 通过 |
 | 充电 50 桩 | 0.007 ms | P99 ≤3ms / 硬超时 20ms | 通过 |
 
-> 基准为均值；P99 需在 500 车模拟器压测环境复测。
+管制分布探测（2000 竞争者，5 次 × 300 样本，独立探针）：
+
+| 轮次 | p50 | p95 | p99 | max |
+| --- | --- | --- | --- | --- |
+| 1 | 1.31 ms | 2.12 ms | 2.30 ms | 2.84 ms |
+| 2 | 1.23 ms | 2.33 ms | 2.73 ms | 2.89 ms |
+| 3 | 1.03 ms | 1.81 ms | 2.55 ms | 2.81 ms |
+| 4 | 1.40 ms | 2.51 ms | 2.76 ms | 2.84 ms |
+| 5 | 1.33 ms | 2.07 ms | 2.31 ms | 2.98 ms |
+
+> 首轮（冷启动）探针 p99 4.07ms，预热后稳定在 2.30–2.76ms。正式验收仍需在目标硬件 + 500 车
+> 模拟器环境按 `algo_traffic_cost_ms` 复测 P99（见第 6 节）。
 
 ## 5. 复跑方式
 
 ```bash
-cd algorithms
+cd <repo>
 go vet ./...
 go test ./... -count=1
-go test ./... -run '^$' -bench . -benchtime=20x
+go test ./internal/algo/plugins/... -run '^$' -bench . -benchtime=20x -benchmem
 ```
 
-## 6. 遗留与说明
+## 6. 500 车目标环境复测方案（ALG-009）
 
-- 契约 v1.1 已裁定全部 28 项缺口；实现侧未修改契约。
-- 宿主侧降级 fallback（第 8 章）与插件注册/调用骨架（7.1/7.3）归属调度核心，不在本步交付；仓库提供等价输出校验函数。
-- 路径插件无缓存（7.4），缓存 TTL 由宿主参数表提供（G-10）。
+1. **基线数据**：用 500 车模拟器生成 2000 竞争者快照（每车 4 锁：站点/边/路口/区域），`WaitedMs`
+   取 0–60s 分布、优先级 3 档各 1/3、约 10% 车辆持有共享锁，记录 10 分钟周期序列。
+2. **埋点口径**：`algo_traffic_cost_ms` 由宿主 `OnDecision.cost` 直方图上报（本次已修复恒 0 问题），
+   按 1 分钟窗口统计 p50/p95/p99/max；同时记录 `plugin_degrade_total{reason="timeout"}`。
+3. **判定**：p99 ≤3ms 且降级次数 0 视为达标；硬超时 10ms 触发次数必须为 0。
+4. **压测矩阵**：500/800/1000 车 × 每车 2/4/6 锁，各跑 3 轮取最差 p99；同时观察 `GOGC` 对 p99 的
+   影响，必要时固定 GOGC 或复用快照缓冲。
+5. **回退阈值**：若 p99 >3ms，按“预分配 → 复用快照缓冲 → 锁键整数索引化”顺序继续优化，
+   每轮复跑本方案记录前后数据。
+
+## 7. 遗留与说明
+
+- 契约 v1.1 已裁定全部 28 项缺口；实现侧未修改契约。ALG-011 的同站原因码建议在 v1.2 增补 `same_station`。
+- ALG-012：路径 10k 单层 8.76MB/op、跨 3 层 5.43MB/op 为“状态表 + 4 张索引 map”的合计，
+  未复制整图，也不是单个 >1MB 对象；请架构确认 7.4“单对象”口径后再决定是否进一步压缩。
+- 充电插件为单车接口（契约 6.2），50ms 批量窗口由宿主 `charge` 模块逐车循环实现。
 - `-race` 因环境无 cgo 未能执行；插件无包级可变状态，测试均为非并发调用。

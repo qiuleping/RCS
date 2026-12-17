@@ -112,13 +112,14 @@ func ValidateTraffic(in *TrafficInput, out *TrafficOutput) error {
 	}
 
 	// TH-2：Yield/Rollback 只能释放自己持有的锁
+	released := make(map[string]bool)
 	denied := make(map[string]map[string]bool)
 	for _, d := range out.Denials {
 		if !ValidLockType(d.Lock.Type) || !ValidLockMode(d.Lock.Mode) {
 			return invalid("TH-2", "拒绝锁 %s/%s 枚举越界", d.Lock.Type, d.Lock.Key)
 		}
-		if err := validReason(d.Reason); err != nil {
-			return err
+		if !ValidDenialReason(d.Reason) {
+			return invalid("5.3", "拒绝原因 %q 不在契约枚举内", d.Reason)
 		}
 		if d.RetryAfterMs <= 0 {
 			return invalid("5.5", "车辆 %q 拒绝未给 RetryAfterMs", d.VehicleID)
@@ -140,6 +141,7 @@ func ValidateTraffic(in *TrafficInput, out *TrafficOutput) error {
 			if !containsLock(r.Held, l) {
 				return invalid("TH-2", "车辆 %q 未持有锁 %s/%s，不得释放", y.VehicleID, l.Type, l.Key)
 			}
+			released[l.Type+"/"+l.Key] = true
 		}
 	}
 	for _, rb := range out.Rollbacks {
@@ -153,6 +155,18 @@ func ValidateTraffic(in *TrafficInput, out *TrafficOutput) error {
 		for _, l := range rb.Release {
 			if !containsLock(r.Held, l) {
 				return invalid("TH-2", "车辆 %q 未持有锁 %s/%s，不得释放", rb.VehicleID, l.Type, l.Key)
+			}
+			released[l.Type+"/"+l.Key] = true
+		}
+	}
+
+	// TH-9：同批次被 Yield/Rollback 释放的锁不得在本批次再授权（车辆尚未驶离）。
+	if len(released) > 0 {
+		for _, g := range out.Grants {
+			for _, l := range g.Locks {
+				if released[l.Type+"/"+l.Key] {
+					return invalid("TH-9", "锁 %s 本批次已被释放，不得再授权给 %q", l.Key, g.VehicleID)
+				}
 			}
 		}
 	}

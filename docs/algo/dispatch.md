@@ -127,7 +127,12 @@ score(v) = -taskPenalty * (ActiveTasksByVehicle[v] + QueueLen(v)) - etaWeight * 
 
 ## 8. 失败与降级
 
-- 插件 panic/超时/输出非法 → 宿主降级到内置“最近空闲车”（契约 8），本实现不感知。
+- 插件 panic/超时/输出非法/未注册/名称不匹配 → 宿主先记录 `plugin_degrade_event`（不静默），再降级到
+  内置“最近空闲车”（契约 8）。
+- 内置 fallback 评分与契约 §8 原式一致：`cost = ETA + 0.3×队列 + 0.2×(100 − 电量)`，取最小；
+  `Ranked` 按契约 3.3 截断到前 20 条。评分只用 `Meta.Now` 与快照字段，不含 `time.Since` 等当前时间，
+  保证回放确定性。
+- fallback 结果在返回前同样执行 `ValidateDispatch`；非法则本周期不决策并记 `fallback_invalid` 降级。
 - `Decide` 返回错误仅限：入参为空、`ctx` 取消。其余情况一律返回**合法输出**（含空 `VehicleID`），避免无谓降级。
 - 输出保证满足 DH-1～DH-4 与数值合法性，单元测试逐例调用 `algo.ValidateDispatch`。
 

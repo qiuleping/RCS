@@ -48,8 +48,8 @@ elif CurrentTask != nil:
 else（空闲）:
     if Battery <= Force             → charge_now（不可中断，即使桩忙也先占位）
     elif OpportunityEnabled && Battery < Opportunity:
-        最优桩空闲                 → charge_now（可中断）
-        最优桩可排队               → queue（可中断）
+        最优桩空闲                 → charge_now（可中断，随 AllowInterrupt）
+        最优桩可排队               → queue（**恒为可中断**：尚未开始充电，CH-3）
         否则                       → NoChargerBehavior
     else                            → keep_working
 ```
@@ -156,11 +156,23 @@ O(m log m)，m = 车可用桩数（≤50）；空间 O(m)。50 桩实测 ≈0.01
 
 ## 8. 失败与降级
 
-超时/panic/非法输出 → 宿主默认三段阈值策略（≤force 最近桩 charge_now；空闲低于 opportunity 排队/等待；否则继续）。插件输出均通过 `algo.ValidateCharging`（CH-1～CH-6；CH-7 跨车由宿主 `resource_occupancy` 唯一约束保证）。
+超时/panic/非法输出/未注册/名称不匹配 → 宿主先记录降级事件，再用默认三段阈值策略
+（≤force 最近可达桩 charge_now；空闲低于 opportunity 排队/等待；否则继续），fallback 输出同样过
+`ValidateCharging`，非法则本周期不决策。插件输出均通过 `algo.ValidateCharging`
+（CH-1～CH-6 + CH-8；CH-7 跨车由宿主 `resource_occupancy` 唯一约束保证）。
+
+CH-3 口径：`interruptible=false` 只允许 `charge_now`；`queue`/`wait`/`keep_working`/`interrupt`
+一律 `interruptible=true`。`AllowInterrupt=false` 只影响“充电中是否允许被任务打断”，不影响排队态。
+CH-8：`Charging=true && Battery >= Target` 必须返回 `wait`，由宿主结束会话。
 
 ## 9. 测试与基准
 
-夹具：强制充电、机会充电、桩忙排队、任务到来中断、无桩三策略、桩故障跳过、低电量不可达、继续充电、达标收尾、任务中继续执行、任务中强制充电、快充偏好、电量充足；每个输出通过 `algo.ValidateCharging`。
+夹具：强制充电、机会充电、桩忙排队、**AllowInterrupt=false 排队仍可中断**、任务到来中断、无桩三策略、
+桩故障跳过、低电量不可达、继续充电、达标收尾、任务中继续执行、任务中强制充电、快充偏好、电量充足，
+以及 `ValidateCharging` 的 CH-3/CH-8 反例；每个插件输出通过 `algo.ValidateCharging`。
+
+> 充电插件接口是**单车**决策（契约 6.2），v1.0 无批量入口；宿主 50ms 批量窗口由 `charge` 模块
+> 逐车循环调用实现，插件侧无需批处理（ALG-013 说明项）。
 
 ## 10. 相关契约缺口
 

@@ -350,8 +350,14 @@ func (s *searcher) elevatorMoves(station string, floor int) []move {
 		if elevatorUnavailable(opt.State) {
 			continue
 		}
+		optFloors := opt.ServedFloors
 		for _, f := range servedFloors(c) {
 			if f == floor {
+				continue
+			}
+			// ALG-001：ElevatorOption.ServedFloors 非空时以它为准，必须同时服务
+			// 当前层与目标层；否则该梯不能承载本段换层（PH-7 会拒绝）。
+			if len(optFloors) > 0 && (!containsInt(optFloors, floor) || !containsInt(optFloors, f)) {
 				continue
 			}
 			target := c.Halls[f]

@@ -44,7 +44,8 @@
 
 - 手写二叉堆：`f` 升序；`f` 相同按 `g` 降序（沿最优走廊深入，减少平台扩展）；再按状态 ID 稳定排序。
 - 启发式：`h = w_length·d + w_time·d/maxSpeed`，`d` 为到终点的欧氏距离，`maxSpeed` 取车型上限。可采纳、无需预处理（ALT 需要预处理/全局缓存，与 7.4 冲突，见 G-16）。
-- 终止：弹出终点即返回；`maxExpansions`（默认 20 万）与 `ctx` 双重上界。
+- 终止：弹出终点即返回；单腿扩展上界（内部常量 20 万）、`ctx` 与 `Budget` 三重上界。`Budget>0` 时插件
+  自建更严格的子超时（与宿主 250ms 硬超时取小），使 4.2 的 `Budget` 字段语义落地。
 - 多途经点：按顺序逐腿搜索并拼接，腿间重复站点去重。
 
 ### 3.3 代价模型
@@ -139,7 +140,7 @@ eta  = EstWaitSec + EstRideSec
 | `CostWeight=0` | 视为 1，避免整条边零代价 |
 | `LengthM<=0`/NaN | 该边不可用 |
 | 地图 `FloorID=0` | 无法换层，只做同层搜索 |
-| 发生 `maxExpansions` 超限 | `NoPathError{搜索规模超过上限}` |
+| 单腿扩展超过内部上界 | `NoPathError{搜索规模超过上限}` |
 | `ctx` 取消 | 返回 `ctx.Err()`，宿主降级 |
 
 ## 7. 参数（契约 4.6）
@@ -155,11 +156,27 @@ eta  = EstWaitSec + EstRideSec
 | reverseWeight | float | 5.0 | 0–20 | 是 | 掉头惩罚（>120°） |
 | maxDetourRatio | float | 1.5 | 1.0–3.0 | 是 | 绕行上限（相对仅长度最短路） |
 | maxWaypoints | int | 8 | 2–16 | 否 | 途经点上限 |
-| maxExpansions | int | 200000 | 1000–2000000 | 否 | 实现补充：单腿扩展上限 |
+
+> 单腿扩展上界（默认 20 万）是实现内部的安全上界（契约 7.4 要求所有循环有上界），不属于契约 4.6
+> 的可配置参数，因此**不在 `Params()` 中声明**。`cacheTTLSec` 按裁定 G-10 属宿主参数，也不声明。
 
 调参建议：现场道路窄、拥堵多时提高 `congestionWeight`；车端转弯困难时提高 `turnWeight/reverseWeight`；需要严格主干时提高 `roadClassWeight`；`maxDetourRatio` 降低可抑制“为躲轻微拥堵的长绕行”。
 
 > `cacheTTLSec` 按裁定 G-10 属**宿主参数**，不在插件 `Params()` 中声明（`Params()` 快照断言已覆盖），缓存 TTL 与失效由宿主按 `MapVersion` 管理。
+
+### 7.1 电梯服务楼层过滤（ALG-001）
+
+`ConnectorView.ServedFloors` 与 `ElevatorOption.ServedFloors` 都是服务楼层声明，取**交集**：
+`ElevatorOption.ServedFloors` 非空时，必须同时包含当前层与目标层，否则该梯不生成换层转移；
+`ElevatorOption` 缺失或状态为 `fault/offline/disabled` 一律跳过（G-12）。这样可保证电梯分层服务、
+检修或两处数据不一致时不会选到“不服务目标楼层”的梯，避免输出被 PH-7 拒绝后降级。
+
+### 7.2 同站路径的可解释性（ALG-011）
+
+`Waypoints` 首尾相同（零位移）时仍输出一段一站路径，并保证 `Reasons ≥1`。契约 4.3 的 4 个合法
+code 中没有“同站/零位移”，实现取 `road_class_preferred` 并在 message 中显式写明“起点与终点相同，
+无需通行”；若后续契约补充 `same_station`，替换该 code 即可。`ValidatePlan` 对 `Reasons` 做
+“≥1 条 + code 白名单”校验。
 
 ## 8. 失败与降级
 

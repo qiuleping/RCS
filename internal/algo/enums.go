@@ -37,6 +37,7 @@ const (
 	DenialPriorityLower = "priority_lower"
 	DenialDeadlockAvoid = "deadlock_avoid"
 	DenialCapacityFull  = "capacity_full"
+	DenialRetryAfter    = "retry_after"
 
 	PlanReasonRoadClassPreferred = "road_class_preferred"
 	PlanReasonDetourCongestion   = "detour_congestion"
@@ -106,8 +107,24 @@ var validLockTypes = map[string]bool{
 
 var validLockModes = map[string]bool{LockModeExclusive: true, LockModeShared: true}
 
+var validDenialReasons = map[string]bool{
+	DenialResourceBusy: true, DenialPriorityLower: true, DenialDeadlockAvoid: true,
+	DenialCapacityFull: true, DenialRetryAfter: true,
+}
+
+var validPlanReasons = map[string]bool{
+	PlanReasonRoadClassPreferred: true, PlanReasonDetourCongestion: true,
+	PlanReasonElevatorLowWait: true, PlanReasonNoPath: true,
+}
+
 // ValidPriority 判断优先级是否在 four-value 枚举内。
 func ValidPriority(p string) bool { return validPriorities[p] }
+
+// ValidDenialReason 判断拒绝原因是否在契约 5.3 的 5 值枚举内。
+func ValidDenialReason(r string) bool { return validDenialReasons[r] }
+
+// ValidPlanReason 判断路径理由 code 是否在契约 4.3 的 4 值枚举内。
+func ValidPlanReason(code string) bool { return validPlanReasons[code] }
 
 // ValidChargeAction 判断充电动作是否在 5 值枚举内（CH-1）。
 func ValidChargeAction(a string) bool { return validChargeActions[a] }

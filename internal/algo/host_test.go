@@ -1,0 +1,174 @@
+package algo
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+// slowDispatchPlugin 合法但耗时 2ms 的派单插件，用于验证决策耗时记录。
+type slowDispatchPlugin struct{}
+
+func (slowDispatchPlugin) Meta() Meta {
+	return Meta{Name: "slow-dispatch", Version: "1.0.0", Kind: KindDispatch}
+}
+func (slowDispatchPlugin) Params() []ParamSpec { return nil }
+func (slowDispatchPlugin) Decide(_ context.Context, in *DispatchInput) (*DispatchOutput, error) {
+	time.Sleep(2 * time.Millisecond)
+	return &DispatchOutput{
+		VehicleID: in.Candidates[0].VehicleID,
+		Ranked:    []CandidateScore{{VehicleID: in.Candidates[0].VehicleID, Score: 1, ETA: 1}},
+		Reason:    "测试插件：选第一个候选",
+	}, nil
+}
+
+// metaOnlyPlugin 只声明 kind、不实现任何决策接口，用于触发类型不符降级。
+type metaOnlyPlugin struct{ kind Kind }
+
+func (p metaOnlyPlugin) Meta() Meta          { return Meta{Name: "meta-only", Version: "0.0.1", Kind: p.kind} }
+func (p metaOnlyPlugin) Params() []ParamSpec { return nil }
+
+func hostDispatchInput() *DispatchInput {
+	in := dispatchInput()
+	in.Task.FirstStation = StationRef{StationID: "S1", FloorID: 1}
+	return in
+}
+
+func TestRegistryGetFailFast(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register(slowDispatchPlugin{})
+	if p := reg.Get(KindDispatch, "no-such-plugin"); p != nil {
+		t.Fatalf("名称未命中应返回 nil，实际 %v", p.Meta().Name)
+	}
+	if p := reg.Get(KindDispatch, ""); p == nil {
+		t.Fatal("空名称应返回该类型的首个插件")
+	}
+	if p := reg.Get(KindTraffic, "slow-dispatch"); p != nil {
+		t.Fatal("kind 不匹配应返回 nil")
+	}
+}
+
+func TestHostUnknownPluginDegrades(t *testing.T) {
+	host := NewHost(NewRegistry())
+	var reasons []string
+	host.OnDegrade = func(kind Kind, plugin, reason string, detail map[string]any) { reasons = append(reasons, reason) }
+	decisions := 0
+	host.OnDecision = func(kind Kind, plugin, taskID, vehicleID string, output any, cost time.Duration, result string) {
+		decisions++
+		if result != "degraded" {
+			t.Fatalf("降级决策应标记 degraded，实际 %s", result)
+		}
+		if cost < 0 {
+			t.Fatalf("决策耗时不合法: %v", cost)
+		}
+	}
+	out, err := host.InvokeDispatch(t.Context(), "not-registered", hostDispatchInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reasons) != 1 || reasons[0] != "plugin_not_found" {
+		t.Fatalf("应记录 plugin_not_found 降级，实际 %v", reasons)
+	}
+	if out.VehicleID == "" || decisions != 1 {
+		t.Fatalf("应返回内置派单并留痕: out=%+v decisions=%d", out, decisions)
+	}
+}
+
+func TestHostKindMismatchDegrades(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register(metaOnlyPlugin{kind: KindPathPlanner})
+	host := NewHost(reg)
+	var reasons []string
+	host.OnDegrade = func(kind Kind, plugin, reason string, detail map[string]any) { reasons = append(reasons, reason) }
+	in := fallbackPlanInput(twoFloorGraph(true), "S", "G")
+	in.Elevators = []ElevatorOption{{ElevatorID: "EL-1", State: ElevatorStateIdle, EstWaitSec: 5, EstRideSec: 10}}
+	out, err := host.InvokePlan(t.Context(), "meta-only", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reasons) != 1 || reasons[0] != "plugin_kind_mismatch" {
+		t.Fatalf("应记录 plugin_kind_mismatch 降级，实际 %v", reasons)
+	}
+	if len(out.Segments) != 2 {
+		t.Fatalf("应返回内置跨层路径: %+v", out.Segments)
+	}
+}
+
+func TestHostRecordsDecisionCost(t *testing.T) {
+	reg := NewRegistry()
+	reg.Register(slowDispatchPlugin{})
+	host := NewHost(reg)
+	var got time.Duration
+	host.OnDecision = func(kind Kind, plugin, taskID, vehicleID string, output any, cost time.Duration, result string) {
+		if result != "ok" {
+			t.Fatalf("应记录 ok，实际 %s", result)
+		}
+		got = cost
+	}
+	if _, err := host.InvokeDispatch(t.Context(), "slow-dispatch", hostDispatchInput()); err != nil {
+		t.Fatal(err)
+	}
+	if got < 2*time.Millisecond {
+		t.Fatalf("决策耗时应 ≥2ms（ALG-008），实际 %v", got)
+	}
+}
+
+func TestValidateTrafficRejectsReleasedLockRegrant(t *testing.T) {
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	in := &TrafficInput{
+		Meta: SnapshotMeta{Now: now},
+		Contenders: []AccessRequest{
+			{VehicleID: "v-1", Priority: PriorityNormal, Held: []LockRef{{Type: LockTypeEdge, Key: "E-1", Mode: LockModeShared}}},
+			{VehicleID: "v-2", Priority: PriorityNormal, Requested: []LockRef{{Type: LockTypeEdge, Key: "E-1", Mode: LockModeShared}}},
+		},
+		Policy: TrafficPolicy{MaxLeaseMs: 5000},
+	}
+	out := &TrafficOutput{
+		Grants:  []Grant{{VehicleID: "v-2", Locks: []LockRef{{Type: LockTypeEdge, Key: "E-1", Mode: LockModeShared}}, LeaseMs: 5000, Reason: "授权"}},
+		Yields:  []Yield{{VehicleID: "v-1", Release: []LockRef{{Type: LockTypeEdge, Key: "E-1", Mode: LockModeShared}}, Reason: "让行"}},
+		Reasons: map[string]string{},
+	}
+	if err := ValidateTraffic(in, out); err == nil {
+		t.Fatal("TH-9：本批次释放的锁再授权应被拒绝")
+	}
+}
+
+func TestValidateTrafficRejectsUnknownDenialReason(t *testing.T) {
+	in := &TrafficInput{
+		Meta:       SnapshotMeta{Now: time.Now()},
+		Contenders: []AccessRequest{{VehicleID: "v-1", Requested: []LockRef{{Type: LockTypeEdge, Key: "E-1", Mode: LockModeExclusive}}}},
+		Policy:     TrafficPolicy{MaxLeaseMs: 5000},
+	}
+	out := &TrafficOutput{
+		Denials: []Denial{{VehicleID: "v-1", Lock: LockRef{Type: LockTypeEdge, Key: "E-1", Mode: LockModeExclusive}, Reason: "oneway_conflict", RetryAfterMs: 300}},
+		Reasons: map[string]string{},
+	}
+	if err := ValidateTraffic(in, out); err == nil {
+		t.Fatal("拒绝原因不在契约 5.3 枚举内应被拒绝")
+	}
+}
+
+func TestValidatePlanRejectsUnknownReasonAndEmpty(t *testing.T) {
+	g := newFallbackGraph()
+	g.station("S", 1).station("G", 1)
+	g.edge("E-SG", "S", "G", 10)
+	in := fallbackPlanInput(g, "S", "G")
+	base := &PlanOutput{
+		Segments:  []PlanSegment{{FloorID: 1, Stations: []string{"S", "G"}, Edges: []string{"E-SG"}, Cost: 10, LengthM: 10, EtaSec: 6.67}},
+		TotalCost: 10, LengthM: 10, EtaSec: 6.67,
+	}
+	bad := *base
+	bad.Reasons = []DecisionReason{{Code: "fallback", Message: "非法 code"}}
+	if err := ValidatePlan(in, &bad); err == nil {
+		t.Fatal("Reasons code 不在契约枚举内应被拒绝")
+	}
+	empty := *base
+	if err := ValidatePlan(in, &empty); err == nil {
+		t.Fatal("Reasons 为空应被拒绝（契约 4.3 要求 ≥1 条）")
+	}
+	ok := *base
+	ok.Reasons = []DecisionReason{{Code: PlanReasonRoadClassPreferred, Message: "正常理由"}}
+	if err := ValidatePlan(in, &ok); err != nil {
+		t.Fatalf("合法 Reasons 不应报错: %v", err)
+	}
+}

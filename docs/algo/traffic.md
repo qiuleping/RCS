@@ -39,7 +39,8 @@
 
 - 复制 `Locks.Owners` 并按 `Meta.Now` 过滤**已过期租约**（`LeaseUntil <= Now` 视为空闲，但插件不删除，只影响本次裁决）；
 - 本周期授权在插件本地副本上即时生效（version 内互斥），输出后不保留；
-- `LeaseMs` 取 `maxLeaseMs`（默认 5000），恒在 `(0, MaxLeaseMs]`。
+- `LeaseMs` 取 `min(Policy.MaxLeaseMs, Params.maxLeaseMs)`（Policy 缺省 5000）：租约上限只有
+  一个事实源，热更新参数大于策略值时按策略值截断，保证输出恒满足 TH-6。
 
 ### 3.2 排序与老化
 
@@ -56,6 +57,8 @@
 按排序逐个处理（已被判为死锁受害者的跳过）：
 
 1. **超时回退**：`WaitedMs ≥ maxWaitBeforeRollbackMs` → 输出 `Rollback`（释放全部 `Held`，目标位暂填当前位置），本周期不再授权。
+   回退/让行释放的锁进入**本批次已释放集合**，本批次不再授权给任何车辆（TH-9 / G-20）；
+   命中该集合的申请输出 `Denial(resource_busy)`，理由标注“本批次已释放，下一周期再申请”。
 2. **顺序申请**：按 `Requested` 顺序逐锁检查冲突；遇到第一个冲突即停止，已通过的锁形成`Grant` 前缀。
 3. **授权**：只要有前缀（即全部或部分请求）就输出 `Grant`，租约 = `maxLeaseMs`。
 4. **拒绝**：对第一个阻塞锁输出 `Denial`，重试间隔 `retryBackoffMs × (3 − 有效优先级)`（高优先级 1×、普通 2×、低 3×）。
@@ -95,9 +98,9 @@
 
 | 能力 | 实现 |
 | --- | --- |
-| 参数 | `priorityAgingSec/maxLeaseMs/maxWaitBeforeRollbackMs/retryBackoffMs` 可由 `Params` 覆盖 `Policy`；`junctionExclusive` 读 Params 否则读 Policy |
+| 参数 | `priorityAgingSec/maxWaitBeforeRollbackMs/retryBackoffMs` 可由 `Params` 覆盖 `Policy`；`maxLeaseMs` 取 `min(Policy, Params)`；`junctionExclusive` 读 Params 否则读 Policy |
 | 优先级 | 预计算 `ranks` 表，避免裁决循环中重复计算老化 |
-| 锁计数 | 直接扫描锁表与本地授权表，不分配临时切片 |
+| 锁计数 | 按锁键内联 `grantSet`（首车内联、多车共享才追加切片），不为每个锁键单独建 map；输出切片预分配 |
 | 等待图 | `map[string]map[string]string`，节点排序稳定 |
 | 数值 | 租约、重试间隔均为正整数毫秒 |
 
@@ -110,7 +113,9 @@
 | 等待图 + SCC | O(V+E) | V≤c，E≤c+等待边 |
 | 空间 | O(c + 锁数) | 锁表副本、排序切片、SCC 栈 |
 
-基准：2000 竞争者 ≈2.9ms/次（多次运行 2.9–3.3ms 波动，目标 ≤3ms，硬超时 10ms），属于余量最小、需压测重点观察的项。后续可把锁键与车辆键索引化为整数进一步降耗。
+基准（v1.0 回归后）：2000 竞争者 ≈1.2–1.5ms/次，1064 allocs/op、1.23MB/op（修复前 2.9–3.4ms、9150 allocs/op、2.18MB/op）；
+独立探针 p99 2.30–2.76ms（5 次×300 样本，目标 ≤3ms，硬超时 10ms）。分配优化包括：`grantSet` 内联、
+`slices.SortStableFunc` 替代反射排序、输出/锁缓冲预分配、移除中间 reasons map。
 
 ## 6. 边界条件
 

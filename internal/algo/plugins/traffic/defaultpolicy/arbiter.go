@@ -10,8 +10,7 @@ package defaultpolicy
 
 import (
 	"context"
-	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/qiuleping/RCS/internal/algo"
@@ -36,7 +35,7 @@ func (p *Plugin) Meta() algo.Meta {
 }
 
 // Params 实现 algo.Plugin。容量类参数按 id 展开（elevatorCapacity.<id>）无法用
-// ParamSpec 表达，由 TrafficPolicy 传入，见文档“契约缺口”。
+// ParamSpec 表达，由 TrafficPolicy 传入。
 func (p *Plugin) Params() []algo.ParamSpec {
 	return []algo.ParamSpec{
 		{Key: "priorityAgingSec", Type: "int", Default: defAgingSec, Min: algo.Float64(10), Max: algo.Float64(600), Title: "低优先级防饿死老化", Unit: "s", HotReload: true},
@@ -52,23 +51,30 @@ func (p *Plugin) Params() []algo.ParamSpec {
 // Arbitrate 实现 algo.TrafficPlugin。
 func (p *Plugin) Arbitrate(ctx context.Context, in *algo.TrafficInput) (*algo.TrafficOutput, error) {
 	if in == nil {
-		return nil, fmt.Errorf("traffic-priority-fifo: 输入为空")
+		return nil, errEmptyInput
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	a := newArbiter(in)
+	n := len(in.Contenders)
 	out := &algo.TrafficOutput{
-		Grants:    []algo.Grant{},
-		Denials:   []algo.Denial{},
-		Yields:    []algo.Yield{},
-		Rollbacks: []algo.Rollback{},
-		Deadlocks: []algo.DeadlockResolution{},
-		Reasons:   map[string]string{},
+		Grants:    make([]algo.Grant, 0, n),
+		Denials:   make([]algo.Denial, 0, n),
+		Yields:    make([]algo.Yield, 0, n/8),
+		Rollbacks: make([]algo.Rollback, 0, n/16),
+		Deadlocks: make([]algo.DeadlockResolution, 0, n/32),
+		Reasons:   make(map[string]string, n),
 	}
 
+	// 先标记“本批次将释放”的锁（死锁受害者 + 超时回退者），
+	// 保证同批次释放的锁不会再被授权（TH-9）。
 	victims := a.detectDeadlocks(out)
-	for _, ord := range a.order() {
+	a.markRollbackReleases()
+
+	order := a.order()
+	a.lockBuf = make([]algo.LockRef, 0, a.totalRequested())
+	for _, ord := range order {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -79,7 +85,7 @@ func (p *Plugin) Arbitrate(ctx context.Context, in *algo.TrafficInput) (*algo.Tr
 	}
 	out.Meta = map[string]any{
 		"strategy":   "priority_fifo_aging",
-		"contenders": len(in.Contenders),
+		"contenders": n,
 		"grants":     len(out.Grants),
 		"denials":    len(out.Denials),
 		"deadlocks":  len(out.Deadlocks),
@@ -88,6 +94,12 @@ func (p *Plugin) Arbitrate(ctx context.Context, in *algo.TrafficInput) (*algo.Tr
 	}
 	return out, nil
 }
+
+var errEmptyInput = constError("traffic-priority-fifo: 输入为空")
+
+type constError string
+
+func (e constError) Error() string { return string(e) }
 
 type arbiter struct {
 	in         *algo.TrafficInput
@@ -98,30 +110,42 @@ type arbiter struct {
 	retryBase  int
 	rollbackMs int64
 
-	owners  map[string][]algo.LockHolder // 过滤过期后的锁持有者
-	byID    map[string]*algo.AccessRequest
-	ranks   map[string]int
-	granted map[string]map[string]string // key -> vehicleID -> mode（本周期已授权）
-	reasons map[string]string
+	owners   map[string][]algo.LockHolder // 过滤过期后的锁持有者
+	byID     map[string]*algo.AccessRequest
+	ranks    map[string]int
+	granted  map[string]grantSet // key -> 本周期已授权集合
+	released map[string]bool     // 本批次已释放的锁（type/key）
+	lockBuf  []algo.LockRef
 }
 
 func newArbiter(in *algo.TrafficInput) *arbiter {
 	now := in.Meta.Now
 	aging := algo.IntParam(in.Params, "priorityAgingSec", intOr(in.Policy.PriorityAgingSec, defAgingSec))
-	maxLease := algo.IntParam(in.Params, "maxLeaseMs", intOr(in.Policy.MaxLeaseMs, defMaxLeaseMs))
+	maxLease := leaseCap(in)
 	maxWait := algo.IntParam(in.Params, "maxWaitBeforeRollbackMs", intOr(in.Policy.MaxWaitBeforeRollbackMs, defMaxWaitRollback))
 	retry := algo.IntParam(in.Params, "retryBackoffMs", defRetryBackoffMs)
 
 	owners := make(map[string][]algo.LockHolder, len(in.Locks.Owners))
 	for key, holders := range in.Locks.Owners {
-		active := make([]algo.LockHolder, 0, len(holders))
+		expired := false
 		for _, h := range holders {
-			if h.LeaseUntil.IsZero() || now.IsZero() || h.LeaseUntil.After(now) {
-				active = append(active, h)
+			if !h.LeaseUntil.IsZero() && !now.IsZero() && !h.LeaseUntil.After(now) {
+				expired = true
+				break
 			}
 		}
-		if len(active) > 0 {
-			owners[key] = active
+		if !expired {
+			owners[key] = holders
+			continue
+		}
+		filtered := make([]algo.LockHolder, 0, len(holders))
+		for _, h := range holders {
+			if h.LeaseUntil.IsZero() || now.IsZero() || h.LeaseUntil.After(now) {
+				filtered = append(filtered, h)
+			}
+		}
+		if len(filtered) > 0 {
+			owners[key] = filtered
 		}
 	}
 	byID := make(map[string]*algo.AccessRequest, len(in.Contenders))
@@ -147,9 +171,31 @@ func newArbiter(in *algo.TrafficInput) *arbiter {
 		owners:     owners,
 		byID:       byID,
 		ranks:      ranks,
-		granted:    make(map[string]map[string]string, 32),
-		reasons:    map[string]string{},
+		granted:    make(map[string]grantSet, len(in.Contenders)/2),
+		released:   make(map[string]bool, 8),
 	}
+}
+
+// leaseCap 统一租约上限来源：取 Policy 与热更新参数的最小值，保证输出恒满足
+// TH-6（ValidateTraffic 以 Policy.MaxLeaseMs 为上限）。
+func leaseCap(in *algo.TrafficInput) int {
+	policy := in.Policy.MaxLeaseMs
+	if policy <= 0 {
+		policy = defMaxLeaseMs
+	}
+	param := algo.IntParam(in.Params, "maxLeaseMs", 0)
+	if param <= 0 || param > policy {
+		return policy
+	}
+	return param
+}
+
+func (a *arbiter) totalRequested() int {
+	n := 0
+	for i := range a.in.Contenders {
+		n += len(a.in.Contenders[i].Requested)
+	}
+	return n
 }
 
 type ordered struct {
@@ -165,26 +211,56 @@ func (a *arbiter) order() []ordered {
 		c := &a.in.Contenders[i]
 		list = append(list, ordered{id: c.VehicleID, rank: a.ranks[c.VehicleID], waited: c.WaitedMs, deadline: c.DeadlineMs})
 	}
-	sort.SliceStable(list, func(i, j int) bool {
-		if list[i].rank != list[j].rank {
-			return list[i].rank > list[j].rank
+	// slices.SortStableFunc 为泛型实现，避免 sort.SliceStable 的反射开销（ALG-009）。
+	slices.SortStableFunc(list, func(a, b ordered) int {
+		if a.rank != b.rank {
+			return b.rank - a.rank
 		}
-		if list[i].waited != list[j].waited {
-			return list[i].waited > list[j].waited
+		if a.waited != b.waited {
+			if a.waited > b.waited {
+				return -1
+			}
+			return 1
 		}
-		di, dj := list[i].deadline, list[j].deadline
-		if di == 0 {
-			di = 1 << 62
+		da, db := a.deadline, b.deadline
+		if da == 0 {
+			da = 1 << 62
 		}
-		if dj == 0 {
-			dj = 1 << 62
+		if db == 0 {
+			db = 1 << 62
 		}
-		if di != dj {
-			return di < dj
+		if da != db {
+			if da < db {
+				return -1
+			}
+			return 1
 		}
-		return list[i].id < list[j].id
+		switch {
+		case a.id < b.id:
+			return -1
+		case a.id > b.id:
+			return 1
+		default:
+			return 0
+		}
 	})
 	return list
+}
+
+// markRollbackReleases 预标记超时回退者将释放的锁，避免同批次被其他车申请到。
+func (a *arbiter) markRollbackReleases() {
+	if a.rollbackMs <= 0 {
+		return
+	}
+	for i := range a.in.Contenders {
+		c := &a.in.Contenders[i]
+		if c.WaitedMs < a.rollbackMs {
+			continue
+		}
+		for _, l := range c.Held {
+			a.released[lockID(l)] = true
+		}
+	}
 }
 
 func (a *arbiter) arbitrateOne(ord ordered, out *algo.TrafficOutput) {
@@ -195,18 +271,21 @@ func (a *arbiter) arbitrateOne(ord ordered, out *algo.TrafficOutput) {
 	// 超时回退优先于继续等待
 	if a.rollbackMs > 0 && c.WaitedMs >= a.rollbackMs {
 		rel := a.releaseFor(c.VehicleID)
+		for _, l := range rel {
+			a.released[lockID(l)] = true
+		}
 		rb := algo.Rollback{
 			VehicleID: c.VehicleID,
 			ToStation: c.Position.StationID,
 			Release:   rel,
-			Reason:    fmt.Sprintf("等待 %dms 超过回退阈值 %dms，回退到 %s 释放占用", c.WaitedMs, a.rollbackMs, c.Position.StationID),
+			Reason:    "等待超过回退阈值，回退到安全位并释放占用",
 		}
 		out.Rollbacks = append(out.Rollbacks, rb)
 		out.Reasons[c.VehicleID] = rb.Reason
 		return
 	}
 
-	acquired := make([]algo.LockRef, 0, len(c.Requested))
+	start := len(a.lockBuf)
 	var blockLock *algo.LockRef
 	reasonCode := ""
 	holderRank := -1
@@ -220,14 +299,11 @@ func (a *arbiter) arbitrateOne(ord ordered, out *algo.TrafficOutput) {
 			break
 		}
 		a.reserve(c.VehicleID, l)
-		acquired = append(acquired, l)
+		a.lockBuf = append(a.lockBuf, l)
 	}
+	acquired := a.lockBuf[start:]
 
 	if len(acquired) > 0 {
-		lease := a.maxLease
-		if lease <= 0 {
-			lease = defMaxLeaseMs
-		}
 		reason := "获得部分路权（首个冲突锁已拒绝）"
 		if blockLock == nil {
 			reason = "按优先级与等待时长获得全部请求路权"
@@ -235,10 +311,10 @@ func (a *arbiter) arbitrateOne(ord ordered, out *algo.TrafficOutput) {
 		out.Grants = append(out.Grants, algo.Grant{
 			VehicleID: c.VehicleID,
 			Locks:     acquired,
-			LeaseMs:   lease,
+			LeaseMs:   a.maxLease,
 			Reason:    reason,
 		})
-		a.reasons[c.VehicleID] = reason
+		out.Reasons[c.VehicleID] = reason
 	}
 
 	if blockLock != nil {
@@ -246,28 +322,36 @@ func (a *arbiter) arbitrateOne(ord ordered, out *algo.TrafficOutput) {
 		if code == algo.DenialResourceBusy && holderRank > ord.rank {
 			code = algo.DenialPriorityLower
 		}
+		if code == releasedCode {
+			code = algo.DenialResourceBusy
+		}
 		retry := a.retryFor(ord)
-		reason := fmt.Sprintf("%s 被占用：锁 %s/%s，%dms 后重试", reasonText(code), blockLock.Type, blockLock.Key, retry)
 		out.Denials = append(out.Denials, algo.Denial{
 			VehicleID:    c.VehicleID,
 			Lock:         *blockLock,
 			Reason:       code,
 			RetryAfterMs: retry,
 		})
-		if prev, ok := a.reasons[c.VehicleID]; ok {
-			a.reasons[c.VehicleID] = prev + "；" + reason
-		} else {
-			a.reasons[c.VehicleID] = reason
+		msg := "锁 " + blockLock.Key + " 暂不可用，稍后重试"
+		if reasonCode == releasedCode {
+			msg = "锁 " + blockLock.Key + " 本批次已释放，下一周期再申请"
 		}
-	}
-	if msg, ok := a.reasons[c.VehicleID]; ok {
-		out.Reasons[c.VehicleID] = msg
+		if prev, ok := out.Reasons[c.VehicleID]; ok {
+			out.Reasons[c.VehicleID] = prev + "；" + msg
+		} else {
+			out.Reasons[c.VehicleID] = msg
+		}
 	}
 }
 
+// releasedCode 内部哨兵：请求锁在本批次被释放，按 TH-9 不得再授权。
+const releasedCode = "released_this_batch"
+
 // conflict 返回冲突原因与现有持有者中的最高优先级；无冲突返回空串。
-// 直接扫描锁表与本周期占用，避免为每次裁决分配切片。
 func (a *arbiter) conflict(vehicle string, l algo.LockRef) (string, int) {
+	if a.released[lockID(l)] {
+		return releasedCode, -1
+	}
 	count := 0
 	maxRank := -1
 	hasExclusive := false
@@ -276,22 +360,22 @@ func (a *arbiter) conflict(vehicle string, l algo.LockRef) (string, int) {
 			continue
 		}
 		count++
-		if r := a.rankOf(h.VehicleID); r > maxRank {
+		if r := a.ranks[h.VehicleID]; r > maxRank {
 			maxRank = r
 		}
 		if h.Mode == algo.LockModeExclusive {
 			hasExclusive = true
 		}
 	}
-	for v, mode := range a.granted[l.Key] {
-		if v == vehicle {
-			continue
+	if gs, ok := a.granted[l.Key]; ok {
+		n, ex := gs.others(vehicle)
+		count += n
+		if n > 0 {
+			if r := gs.maxRank(a.ranks); r > maxRank {
+				maxRank = r
+			}
 		}
-		count++
-		if r := a.rankOf(v); r > maxRank {
-			maxRank = r
-		}
-		if mode == algo.LockModeExclusive {
+		if ex {
 			hasExclusive = true
 		}
 	}
@@ -334,15 +418,61 @@ func (a *arbiter) conflict(vehicle string, l algo.LockRef) (string, int) {
 	return "", maxRank
 }
 
-func (a *arbiter) rankOf(vehicle string) int {
-	return a.ranks[vehicle]
+func (a *arbiter) reserve(vehicle string, l algo.LockRef) {
+	gs := a.granted[l.Key]
+	gs.add(vehicle, l.Mode)
+	a.granted[l.Key] = gs
 }
 
-func (a *arbiter) reserve(vehicle string, l algo.LockRef) {
-	if a.granted[l.Key] == nil {
-		a.granted[l.Key] = make(map[string]string, 2)
+// grantSet 单锁的本周期授权集合。首个车辆内联，只有多车共享同一锁时才分配
+// 追加切片，避免每个锁键各建一个 map（ALG-009 分配优化）。
+type grantSet struct {
+	first     string
+	rest      []string
+	count     int
+	exclusive bool
+}
+
+func (g *grantSet) add(vehicle, mode string) {
+	if g.count == 0 {
+		g.first = vehicle
+	} else {
+		g.rest = append(g.rest, vehicle)
 	}
-	a.granted[l.Key][vehicle] = l.Mode
+	g.count++
+	if mode == algo.LockModeExclusive {
+		g.exclusive = true
+	}
+}
+
+// others 返回除 vehicle 外的授权数及是否存在互斥授权。
+func (g grantSet) others(vehicle string) (int, bool) {
+	n := g.count
+	if g.first == vehicle {
+		n--
+	}
+	for _, v := range g.rest {
+		if v == vehicle {
+			n--
+		}
+	}
+	return n, g.exclusive
+}
+
+// maxRank 返回本锁已授权车辆中的最高优先级（不含自己由调用方过滤）。
+func (g grantSet) maxRank(ranks map[string]int) int {
+	m := -1
+	if g.count > 0 {
+		if r := ranks[g.first]; r > m {
+			m = r
+		}
+	}
+	for _, v := range g.rest {
+		if r := ranks[v]; r > m {
+			m = r
+		}
+	}
+	return m
 }
 
 func (a *arbiter) junctionExclusive() bool {
@@ -376,17 +506,8 @@ func (a *arbiter) releaseFor(vehicle string) []algo.LockRef {
 	return rel
 }
 
-func reasonText(code string) string {
-	switch code {
-	case algo.DenialPriorityLower:
-		return "优先级低于持有者"
-	case algo.DenialCapacityFull:
-		return "容量已满"
-	case algo.DenialDeadlockAvoid:
-		return "为避免死锁"
-	default:
-		return "资源被占用"
-	}
+func lockID(l algo.LockRef) string {
+	return l.Type + "/" + l.Key
 }
 
 func intOr(v, def int) int {

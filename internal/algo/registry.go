@@ -19,6 +19,8 @@ func (r *Registry) Register(p Plugin) {
 	r.plugins[m.Kind] = append(r.plugins[m.Kind], p)
 }
 
+// Get 按 kind + name 取插件。name 未命中时返回 nil（fail-fast，契约 7.3）：
+// 名称错误或未注册不得静默回退到列表首个插件，由宿主记录降级事件。
 func (r *Registry) Get(kind Kind, name string) Plugin {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -26,14 +28,15 @@ func (r *Registry) Get(kind Kind, name string) Plugin {
 	if len(list) == 0 {
 		return nil
 	}
-	if name != "" {
-		for _, p := range list {
-			if p.Meta().Name == name {
-				return p
-			}
+	if name == "" {
+		return list[0]
+	}
+	for _, p := range list {
+		if p.Meta().Name == name {
+			return p
 		}
 	}
-	return list[0]
+	return nil
 }
 
 func (r *Registry) List(kind Kind) []Plugin {

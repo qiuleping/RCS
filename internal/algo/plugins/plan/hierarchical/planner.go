@@ -36,9 +36,9 @@ func (p *Plugin) Meta() algo.Meta {
 	return algo.Meta{Name: "plan-hierarchical-astar", Version: "1.0.0", Kind: algo.KindPathPlanner}
 }
 
-// Params 实现 algo.Plugin，字段与契约 4.6 对齐；maxExpansions 为实现补充的
-// 搜索上界（契约 7.4 要求所有循环有上界）。cacheTTLSec 属宿主参数，按裁定 G-10
-// 不在插件参数中声明。
+// Params 实现 algo.Plugin，字段与契约 4.6 对齐；maxExpansions 是实现内部的
+// 搜索上界（契约 7.4 要求所有循环有上界），不属于契约可配置参数，故不在
+// Params() 中声明。cacheTTLSec 属宿主参数，按裁定 G-10 也不在插件参数中声明。
 func (p *Plugin) Params() []algo.ParamSpec {
 	return []algo.ParamSpec{
 		{Key: "lengthWeight", Type: "float", Default: 1.0, Min: algo.Float64(0), Max: algo.Float64(10), Title: "长度权重", HotReload: true},
@@ -50,7 +50,6 @@ func (p *Plugin) Params() []algo.ParamSpec {
 		{Key: "reverseWeight", Type: "float", Default: 5.0, Min: algo.Float64(0), Max: algo.Float64(20), Title: "掉头惩罚", HotReload: true},
 		{Key: "maxDetourRatio", Type: "float", Default: defMaxDetourRatio, Min: algo.Float64(1), Max: algo.Float64(3), Title: "绕行上限（相对最短路）", Unit: "倍", HotReload: true},
 		{Key: "maxWaypoints", Type: "int", Default: defMaxWaypoints, Min: algo.Float64(2), Max: algo.Float64(16), Title: "途经点上限", Unit: "个", HotReload: false},
-		{Key: "maxExpansions", Type: "int", Default: defMaxExpansions, Min: algo.Float64(1000), Max: algo.Float64(2000000), Title: "单腿搜索扩展节点上限", Unit: "节点", HotReload: false},
 	}
 }
 
@@ -69,10 +68,17 @@ func (p *Plugin) Plan(ctx context.Context, in *algo.PlanInput) (*algo.PlanOutput
 	if len(in.Waypoints) > maxWP {
 		return nil, fmt.Errorf("plan-hierarchical: 途经点 %d 个超过上限 %d", len(in.Waypoints), maxWP)
 	}
+	// 契约 4.2：Budget 是本次规划的耗时预算；宿主另有 250ms 硬超时，
+	// 这里取二者更严格者，使字段语义落地（ALG-013）。
+	if in.Budget > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, in.Budget)
+		defer cancel()
+	}
 
 	w := weightsOf(in)
 	maxDetour := algo.FloatParam(in.Params, "maxDetourRatio", defMaxDetourRatio)
-	maxExpand := algo.IntParam(in.Params, "maxExpansions", defMaxExpansions)
+	maxExpand := defMaxExpansions
 
 	cm := costModel{
 		w:        w,
@@ -177,6 +183,16 @@ func (p *Plugin) Plan(ctx context.Context, in *algo.PlanInput) (*algo.PlanOutput
 				Detail:  map[string]any{"elevatorId": ch.ElevatorID, "candidates": n},
 			})
 		}
+	}
+
+	// ALG-011：契约 4.3 要求 Reasons ≥1。同站（零位移）路径没有主干/绕行/电梯
+	// 可解释项，而契约 4.3 的 4 个合法 code 中没有“同站/零位移”，这里取
+	// road_class_preferred 并在 message 中显式说明，避免空 Reasons。
+	if len(reasons) == 0 {
+		reasons = append(reasons, algo.DecisionReason{
+			Code:    algo.PlanReasonRoadClassPreferred,
+			Message: "起点与终点相同（同站），无需通行；主干/绕行/电梯择优均不适用",
+		})
 	}
 
 	return &algo.PlanOutput{

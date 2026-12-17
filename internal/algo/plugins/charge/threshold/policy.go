@@ -147,7 +147,9 @@ func (p *Plugin) Decide(ctx context.Context, in *algo.ChargingInput) (*algo.Char
 				fmt.Sprintf("空闲且电量 %d%% 低于机会阈值 %d%%，%s 空闲可就近充电", v.Battery, cfg.th.Opportunity, best.id), valid), nil
 		}
 		if best.queueable {
-			return output(in, cfg, algo.ChargeActionQueue, best.id, cfg.th.Target, cfg.policy.AllowInterrupt, priorityQueue,
+			// CH-3：interruptible=false 只允许 charge_now；排队车辆尚未开始充电，
+			// 必须标记可中断，否则排队态无法被任务打断。
+			return output(in, cfg, algo.ChargeActionQueue, best.id, cfg.th.Target, true, priorityQueue,
 				fmt.Sprintf("空闲且电量 %d%% 低于机会阈值 %d%%，在 %s 排队（前方 %d 辆）", v.Battery, cfg.th.Opportunity, best.id, best.queueLen), valid), nil
 		}
 		return noCharger(in, cfg, valid,

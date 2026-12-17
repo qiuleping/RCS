@@ -25,6 +25,17 @@ func ValidatePlan(in *PlanInput, out *PlanOutput) error {
 	if len(out.Segments) == 0 {
 		return invalid("PH-5", "Segments 为空")
 	}
+	if len(out.Reasons) == 0 {
+		return invalid("4.3", "Reasons 至少 1 条")
+	}
+	for i, r := range out.Reasons {
+		if !ValidPlanReason(r.Code) {
+			return invalid("4.3", "Reasons[%d] code %q 不在契约枚举内", i, r.Code)
+		}
+		if err := validReason(r.Message); err != nil {
+			return err
+		}
+	}
 	if !finite(out.TotalCost) || !finite(out.LengthM) || !finite(out.EtaSec) {
 		return invalid("PH-9", "汇总数值非法")
 	}

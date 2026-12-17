@@ -78,6 +78,11 @@ func ValidateCharging(in *ChargingInput, out *ChargingOutput) error {
 		return invalid("CH-3", "interruptible=false 仅允许 Action=charge_now，当前 %q", out.Action)
 	}
 
+	// CH-8：已在充电且电量达到/超过目标时必须 wait，由宿主结束会话。
+	if v.Charging && v.Battery >= in.Thresholds.Target && out.Action != ChargeActionWait {
+		return invalid("CH-8", "充电中电量 %d%% 已达目标 %d%%，必须 wait", v.Battery, in.Thresholds.Target)
+	}
+
 	// CH-4：电量 ≤ Force 时必须充电（存在可达且可用的桩时）
 	if v.Battery <= in.Thresholds.Force && len(reachable) > 0 && out.Action != ChargeActionNow {
 		return invalid("CH-4", "电量 %d%% ≤ 强制阈值 %d%%，必须 charge_now", v.Battery, in.Thresholds.Force)

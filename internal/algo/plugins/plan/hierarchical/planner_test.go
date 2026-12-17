@@ -293,6 +293,58 @@ func TestPlanFixtures(t *testing.T) {
 		}
 	})
 
+	t.Run("同站路径仍有理由", func(t *testing.T) {
+		g := simpleFloor()
+		in := planInput(g, "S", "S")
+		out, err := p.Plan(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Segments) != 1 || len(out.Segments[0].Stations) != 1 {
+			t.Fatalf("同站应输出 1 段 1 站: %s", describe(out))
+		}
+		if len(out.Reasons) == 0 {
+			t.Fatal("ALG-011：Reasons 至少 1 条")
+		}
+		if err := algo.ValidatePlan(in, out); err != nil {
+			t.Fatalf("校验失败: %v", err)
+		}
+	})
+
+	t.Run("电梯不服务目标楼层时跳过", func(t *testing.T) {
+		g := twoFloor()
+		in := planInput(g, "S", "G")
+		// EL-2 等待更短，但 ServedFloors 不含 2 层，不能服务 1→2；
+		// 应改选等待更长的 EL-1（ALG-001）。
+		in.Elevators = []algo.ElevatorOption{
+			{ElevatorID: "EL-1", ServedFloors: []int{1, 2}, State: algo.ElevatorStateIdle, CurrentFloor: 1, Capacity: 1, EstWaitSec: 40, EstRideSec: 10},
+			{ElevatorID: "EL-2", ServedFloors: []int{1, 3}, State: algo.ElevatorStateIdle, CurrentFloor: 1, Capacity: 1, EstWaitSec: 5, EstRideSec: 10},
+		}
+		out, err := p.Plan(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.ElevatorChoices) != 1 || out.ElevatorChoices[0].ElevatorID != "EL-1" {
+			t.Fatalf("应跳过不服务 2 层的 EL-2，实际 %+v", out.ElevatorChoices)
+		}
+		if err := algo.ValidatePlan(in, out); err != nil {
+			t.Fatalf("校验失败: %v", err)
+		}
+	})
+
+	t.Run("全部电梯不服务目标楼层无解", func(t *testing.T) {
+		g := twoFloor()
+		in := planInput(g, "S", "G")
+		in.Elevators = []algo.ElevatorOption{
+			{ElevatorID: "EL-1", ServedFloors: []int{1, 3}, State: algo.ElevatorStateIdle, EstWaitSec: 5, EstRideSec: 10},
+			{ElevatorID: "EL-2", ServedFloors: []int{1, 3}, State: algo.ElevatorStateIdle, EstWaitSec: 5, EstRideSec: 10},
+		}
+		_, err := p.Plan(context.Background(), in)
+		if !algo.IsNoPath(err) || !strings.Contains(err.Error(), "无可用电梯") {
+			t.Fatalf("期望“无可用电梯”无解，实际 %v", err)
+		}
+	})
+
 	t.Run("唯一电梯缺失无解", func(t *testing.T) {
 		g := newGraph()
 		g.addStation("S", 1, 0, 0)
