@@ -81,11 +81,16 @@ function qs (query) {
   return parts.length ? `?${parts.join('&')}` : ''
 }
 
+function authHeaders (auth = true) {
+  const headers = { Accept: 'application/json' }
+  if (auth && tokens?.accessToken) headers.Authorization = `Bearer ${tokens.accessToken}`
+  return headers
+}
+
 export async function request (path, { method = 'GET', body, query, auth = true, retry = true } = {}) {
   if (auth) await ensureLogin()
-  const headers = { Accept: 'application/json' }
+  const headers = authHeaders(auth)
   if (body !== undefined) headers['Content-Type'] = 'application/json'
-  if (auth && tokens?.accessToken) headers.Authorization = `Bearer ${tokens.accessToken}`
   const resp = await fetch(BASE + path + qs(query), {
     method, headers, body: body === undefined ? undefined : JSON.stringify(body)
   })
@@ -102,6 +107,26 @@ export async function request (path, { method = 'GET', body, query, auth = true,
     throw err
   }
   return { code: payload.code, data: payload.data, page: payload.page, traceId: payload.traceId }
+}
+
+// 文件下载：沿用 JWT/刷新逻辑，返回 Blob 与文件名（用于 GET /tasks/export）。
+export async function download (path, { query, retry = true } = {}) {
+  await ensureLogin()
+  let resp = await fetch(BASE + path + qs(query), { headers: authHeaders(true) })
+  if (resp.status === 401 && retry) {
+    try { await refresh() } catch { saveTokens(null); await login() }
+    return download(path, { query, retry: false })
+  }
+  if (!resp.ok) {
+    const payload = await resp.json().catch(() => ({ code: 'RCS-9001', message: `HTTP ${resp.status}` }))
+    const err = new Error(payload.message || `HTTP ${resp.status}`)
+    err.code = payload.code
+    err.status = resp.status
+    throw err
+  }
+  const disposition = resp.headers.get('Content-Disposition') || ''
+  const match = /filename="?([^";]+)"?/.exec(disposition)
+  return { blob: await resp.blob(), filename: match ? match[1] : `export-${Date.now()}.csv` }
 }
 
 export async function wsTicket () {

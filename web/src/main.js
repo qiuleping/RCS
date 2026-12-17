@@ -9,7 +9,7 @@ import './styles/base.css'
 import App from './App.vue'
 import router from './router'
 import { app } from './store'
-import { bootstrap } from './live/data'
+import { bootstrap, loadMapData } from './live/data'
 import { MAPS, SCENES } from './live/maps'
 
 async function start () {
@@ -18,9 +18,14 @@ async function start () {
   } catch (err) {
     console.error('[rcs] 初始化失败：请确认 rcs-api / PostgreSQL / Redis 已启动', err)
   }
-  if (!app.mapId && MAPS[0]) app.mapId = MAPS[0].id
-  if (!app.sceneId && SCENES[0]) app.sceneId = SCENES[0].id
-  app.floorId = (MAPS[0]?.floors || 1) >= 2 ? 2 : 1
+  // 默认落到 500 车演示地图 WH-MAIN（存在时），否则取第一张地图。
+  const preferred = MAPS.find(m => m.code === 'WH-MAIN') || MAPS[0]
+  if (!app.mapId && preferred) app.mapId = preferred.id
+  if (!app.sceneId && SCENES[0]) app.sceneId = preferred?.sceneIds?.[0] || SCENES[0].id
+  app.floorId = (preferred?.floors || 1) >= 2 ? 2 : 1
+  if (preferred) {
+    try { await loadMapData(preferred.id) } catch (err) { console.warn('[rcs] 初始地图数据加载失败', err) }
+  }
   createApp(App).use(router).mount('#app')
 }
 

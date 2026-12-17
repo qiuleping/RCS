@@ -7,12 +7,13 @@ import Glyph from '../components/Glyph.vue'
 import { api } from '../live/api'
 import { dataset, tasksOf, CLIENT_IDS } from '../live/data'
 import { ENUMS, CN } from '../live/maps'
-import { app, currentMap, fmt, fmtMs, dayStart, pushToast, cn, csvDownload } from '../store'
+import { app, currentMap, fmt, fmtMs, dayStart, pushToast, toastError, cn, saveBlob } from '../store'
 import { rt } from '../live/realtime'
 
 const rows = ref([])
 const page = ref({ total: 0, hasMore: false, nextCursor: null })
 const loading = ref(false)
+const exporting = ref(false)
 const detail = ref(null)
 const detailLoading = ref(false)
 const filtersOpen = ref(false)
@@ -32,6 +33,15 @@ const priorityValue = ref('high')
 const reason = ref('')
 const busy = ref(false)
 let searchTimer = null
+let vehicleTimer = null
+
+const detailActions = computed(() => detail.value?.actions || [])
+const detailCarriers = computed(() => detail.value?.carrierNos || [])
+const detailCrossLayer = computed(() => {
+  const list = detailActions.value
+  return list.length > 1 && list.some(a => a.layer !== list[0].layer)
+})
+const detailPending = computed(() => !!detailLoading.value && !detail.value)
 
 const statusCounts = computed(() => {
   void rt.revision
@@ -63,6 +73,7 @@ async function load (reset = true) {
   try {
     const res = await api.listTasks({
       mapId: app.mapId,
+      sceneId: app.sceneId || undefined,
       status: filters.value.status,
       priority: filters.value.priority,
       clientId: filters.value.clientId || undefined,
@@ -75,18 +86,28 @@ async function load (reset = true) {
     })
     rows.value = reset ? res.data : rows.value.concat(res.data)
     page.value = { ...res.page }
+    if (reset && app.taskOpenId) {
+      const row = rows.value.find(t => t.id === app.taskOpenId)
+      if (row) void openDetail(row)
+      app.taskOpenId = ''
+    }
   } catch (e) {
-    pushToast({ kind: 'err', title: '任务列表加载失败', message: e.message, meta: e.code })
+    toastError('任务列表加载失败', e)
   } finally { loading.value = false }
 }
 
 onMounted(load)
-watch(() => [app.mapId, app.taskKeyword], () => { filters.value.keyword = app.taskKeyword; load() })
+watch(() => [app.mapId, app.sceneId, app.taskKeyword], () => { filters.value.keyword = app.taskKeyword; load() })
 watch(() => filters.value.status.slice(), () => load())
 watch(() => filters.value.priority.slice(), () => load())
 watch(() => filters.value.clientId, () => load())
 watch(() => filters.value.from, () => load())
 watch(() => filters.value.to, () => load())
+watch(() => filters.value.limit, () => load())
+watch(() => filters.value.vehicleId, () => {
+  clearTimeout(vehicleTimer)
+  vehicleTimer = setTimeout(load, 320)
+})
 watch(() => filters.value.keyword, () => {
   clearTimeout(searchTimer)
   searchTimer = setTimeout(() => { app.taskKeyword = filters.value.keyword; load() }, 320)
@@ -109,24 +130,25 @@ async function openDetail (row) {
     const res = await api.getTask(row.id)
     detail.value = res.data
   } catch (e) {
-    pushToast({ kind: 'err', title: '任务详情加载失败', message: e.message, meta: e.code })
+    toastError('任务详情加载失败', e)
   } finally { detailLoading.value = false }
 }
 
 function askCancel () {
   if (!canCancel.value) return
+  reason.value = ''
   dialog.value = {
     open: true, kind: 'danger', title: '取消任务', confirmText: '确认取消',
     text: `将 ${detail.value.extTaskId} 置为 cancel，并写 task_event、触发状态反馈、释放站点/路段/电梯/库位占用（EXT-003 判据 4）。`,
     action: async () => {
       busy.value = true
       try {
-        await api.cancelTask(detail.value.id, '操作员在任务中心取消')
+        await api.cancelTask(detail.value.id, reason.value.trim() || '操作员在任务中心取消')
         pushToast({ kind: 'ok', title: '任务已取消', message: `${detail.value.extTaskId} → cancel`, meta: 'outbox → 状态反馈' })
         dialog.value.open = false
         await refreshDetail(); await load()
       } catch (e) {
-        pushToast({ kind: 'err', title: '取消失败', message: e.message, meta: e.code })
+        toastError('取消失败', e)
       } finally { busy.value = false }
     }
   }
@@ -146,7 +168,7 @@ function askPriority () {
         dialog.value.open = false
         await refreshDetail(); await load()
       } catch (e) {
-        pushToast({ kind: 'err', title: '调整失败', message: e.message, meta: e.code })
+        toastError('调整失败', e)
       } finally { busy.value = false }
     }
   }
@@ -166,7 +188,7 @@ function askManual () {
         dialog.value.open = false
         await refreshDetail(); await load()
       } catch (e) {
-        pushToast({ kind: 'err', title: '操作失败', message: e.message, meta: e.code })
+        toastError('操作失败', e)
       } finally { busy.value = false }
     }
   }
@@ -175,19 +197,20 @@ async function refreshDetail () {
   try { const res = await api.getTask(detail.value.id); detail.value = res.data } catch (e) { /* noop */ }
 }
 async function exportCsv () {
+  exporting.value = true
   try {
-    const res = await api.listTasks({
-      mapId: app.mapId, status: filters.value.status, priority: filters.value.priority,
-      clientId: filters.value.clientId || undefined, keyword: filters.value.keyword || undefined,
-      from: isoLocal(filters.value.from), to: isoLocal(filters.value.to), limit: 200
+    const res = await api.exportTasks({
+      mapId: app.mapId, sceneId: app.sceneId || undefined,
+      status: filters.value.status, priority: filters.value.priority,
+      clientId: filters.value.clientId || undefined, vehicleId: filters.value.vehicleId || undefined,
+      keyword: filters.value.keyword || undefined,
+      from: isoLocal(filters.value.from), to: isoLocal(filters.value.to)
     })
-    const header = ['任务ID', '外部任务ID', '来源ClientId', '状态', '优先级', '车辆', '类型', '当前位置', '当前楼层', '创建时间', '分派时间', '完成时间', 'version']
-    const data = res.data.map(t => [t.id, t.extTaskId, t.clientId, t.status, t.priority, t.vehicleCode || '', t.type, t.currentStation || '', t.currentLayer, t.createdAt, t.dispatchedAt || '', t.finishedAt || '', t.version])
-    const n = csvDownload(`tasks_${app.mapId}_${fmt(new Date().toISOString()).replace(/[^\d]/g, '')}.csv`, [header, ...data])
-    pushToast({ kind: 'ok', title: '已导出当前筛选结果', message: `${n} 行 · 已按 NFR-019 脱敏（不含密钥）`, meta: 'GET /api/v1/tasks/export' })
+    saveBlob(res.blob, res.filename || `tasks_${app.mapId}.csv`)
+    pushToast({ kind: 'ok', title: '已导出当前筛选结果', message: 'CSV（UTF-8）· 服务端导出（GET /tasks/export）', meta: 'UI-003 判据 4' })
   } catch (e) {
-    pushToast({ kind: 'err', title: '导出失败', message: e.message })
-  }
+    toastError('导出失败', e)
+  } finally { exporting.value = false }
 }
 
 const sourceColor = { external: 'var(--cyan)', system: 'var(--amber)', vehicle: 'var(--green)', manual: 'var(--violet)' }
@@ -206,7 +229,9 @@ const taskTypeCount = computed(() => {
       </div>
       <div class="spacer" />
       <span class="chip mono">筛选结果 {{ page.total }} 条</span>
-      <button class="btn" @click="exportCsv"><Glyph name="download" :size="13" />导出当前筛选</button>
+      <button class="btn" :disabled="exporting" @click="exportCsv">
+        <span v-if="exporting" class="spin" /><Glyph v-else name="download" :size="13" />导出当前筛选
+      </button>
       <button class="btn" :disabled="loading" @click="load(true)">
         <span v-if="loading" class="spin" /><Glyph v-else name="refresh" :size="13" />刷新
       </button>
@@ -375,7 +400,7 @@ const taskTypeCount = computed(() => {
 
     <!-- 任务详情 -->
     <Drawer
-      v-if="detail || detailLoading"
+      v-if="detail || detailPending"
       :title="detail ? detail.extTaskId : '加载中'"
       :subtitle="detail ? `taskId=${detail.id} · ${detail.clientId} · ${detail.origin}` : ''"
       width="640px"
@@ -395,8 +420,8 @@ const taskTypeCount = computed(() => {
           <span class="chip mono">priority={{ detail.priority }}</span>
           <span class="chip mono">statusSeq={{ detail.statusSeq }}</span>
           <span class="chip mono">version={{ detail.version }}</span>
-          <span class="chip" :class="detail.actions[0].layer !== detail.actions[1].layer ? 'amber' : ''">
-            {{ detail.actions[0].layer !== detail.actions[1].layer ? '跨层任务' : '同层任务' }}
+          <span class="chip" :class="detailCrossLayer ? 'amber' : ''">
+            {{ detailCrossLayer ? '跨层任务' : '同层任务' }}
           </span>
         </div>
 
@@ -407,7 +432,7 @@ const taskTypeCount = computed(() => {
           <div><div class="k">执行车辆</div><div class="v mono">{{ detail.vehicleCode || '未分派' }}</div></div>
           <div><div class="k">指定车辆</div><div class="v mono">{{ detail.requestedVehicleCode || '—' }}</div></div>
           <div><div class="k">当前站点 / 层</div><div class="v mono">{{ detail.currentStation }} · {{ detail.currentLayer }}F</div></div>
-          <div><div class="k">载具 CarrierNo</div><div class="v mono">{{ detail.carrierNos.join(',') || '—' }}</div></div>
+          <div><div class="k">载具 CarrierNo</div><div class="v mono">{{ detailCarriers.join(',') || '—' }}</div></div>
           <div><div class="k">创建时间</div><div class="v mono">{{ fmtMs(detail.createdAt) }}</div></div>
           <div><div class="k">分派时间</div><div class="v mono">{{ fmt(detail.dispatchedAt) }}</div></div>
           <div><div class="k">完成时间</div><div class="v mono">{{ fmt(detail.finishedAt) }}</div></div>
@@ -420,7 +445,7 @@ const taskTypeCount = computed(() => {
         <table class="tbl" style="border:1px solid var(--line-soft)">
           <thead><tr><th style="width:36px">seq</th><th style="width:66px">类型</th><th>站点 / 楼层</th><th style="width:74px">状态</th><th style="width:120px">开始</th><th style="width:120px">结束</th></tr></thead>
           <tbody>
-            <tr v-for="a in detail.actions" :key="a.seq">
+            <tr v-for="a in detailActions" :key="a.seq">
               <td class="mono">{{ a.seq }}</td>
               <td class="mono">{{ a.type }}</td>
               <td class="mono">{{ a.station }} · {{ a.layer }}F</td>
@@ -434,7 +459,7 @@ const taskTypeCount = computed(() => {
 
         <div class="sec-title">状态时间线 TIMELINE <span class="right mono-xs">与实际状态变更一一对应（UI-003 判据 2）</span></div>
         <div class="timeline">
-          <div v-for="ev in detail.timeline" :key="ev.seq" class="tl-item" :class="{ 'is-current': ev.seq === detail.statusSeq }">
+          <div v-for="ev in detail.timeline || []" :key="ev.seq" class="tl-item" :class="{ 'is-current': ev.seq === detail.statusSeq }">
             <span class="seq mono">{{ String(ev.seq).padStart(2, '0') }}</span>
             <span class="rail-dot"><i /></span>
             <div class="tl-body">
@@ -454,7 +479,7 @@ const taskTypeCount = computed(() => {
         </div>
 
         <div class="sec-title">资源占用 RESOURCES</div>
-        <div v-if="detail.resources.length" class="res-list">
+        <div v-if="detail.resources?.length" class="res-list">
           <div v-for="(r, i) in detail.resources" :key="i" class="res-row">
             <span class="chip mono">{{ r.type }}</span>
             <span class="mono">{{ r.id }}</span>
@@ -464,8 +489,8 @@ const taskTypeCount = computed(() => {
         <div v-else class="empty" style="padding:10px">无未释放资源占用（终态任务占用已释放）</div>
 
         <div class="sec-title">原始报文 EXT PAYLOAD <span class="right"><button class="btn sm ghost" @click="extOpen = !extOpen">{{ extOpen ? '收起' : '展开' }}</button></span></div>
-        <pre v-if="extOpen" class="code">{{ JSON.stringify(detail.extPayload, null, 2) }}</pre>
-        <div v-else class="mono-xs">ReqId={{ detail.extPayload.ReqId }} · ClientId={{ detail.extPayload.ClientId }} · 字段透传留痕（EXT-002）</div>
+        <pre v-if="extOpen" class="code">{{ JSON.stringify(detail.extPayload || {}, null, 2) }}</pre>
+        <div v-else class="mono-xs">ReqId={{ detail.extPayload?.ReqId || '—' }} · ClientId={{ detail.extPayload?.ClientId || detail.clientId }} · 字段透传留痕（EXT-002）</div>
       </template>
 
       <template #footer v-if="detail">

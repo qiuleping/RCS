@@ -7,8 +7,8 @@ import Drawer from '../components/Drawer.vue'
 import Glyph from '../components/Glyph.vue'
 import StatusPill from '../components/StatusPill.vue'
 import { api, validateGraph } from '../live/api'
-import { getGraph, CN, ENUMS } from '../live/maps'
-import { app, currentMap, floors, fmtMs, pushToast, cn } from '../store'
+import { getGraph, CN, ENUMS, VEHICLE_TYPES } from '../live/maps'
+import { app, currentMap, floors, fmtMs, pushToast, toastError, cn } from '../store'
 
 const router = useRouter()
 const draft = ref(null)
@@ -79,28 +79,24 @@ onMounted(async () => {
 })
 
 async function reload () {
-  const [g, v] = await Promise.all([api.getMapGraph(app.mapId), api.listVersions(app.mapId)])
-  const graph = g.data
-  // 草稿中预置 2 个阻断问题（重复坐标 / 孤立站点），演示校验—定位—修复—发布闭环
-  if (!graph.stations.some(s => s.stationId === 'S2-998')) {
-    const anchor = graph.stations.find(s => s.floorId === 2 && s.type === 'normal')
-    graph.stations.push({ stationId: 'S2-998', floorId: 2, areaId: 'A3', type: 'normal', x: 112, y: 72, yaw: 0, elevatorId: null, attrs: {} })
-    graph.stations.push({ stationId: 'S2-999', floorId: 2, areaId: anchor.areaId, type: 'normal', x: anchor.x, y: anchor.y, yaw: 0, elevatorId: null, attrs: {} })
-    const a3 = graph.areas.find(a => a.floorId === 2 && a.areaId === 'A3')
-    if (a3) a3.capacity = 0
+  try {
+    const [g, v] = await Promise.all([api.getMapGraph(app.mapId), api.listVersions(app.mapId)])
+    const graph = g.data
+    draft.value = graph
+    draftVersion.value = graph.draftVersion || 0
+    savedJson.value = JSON.stringify(graph)
+    versions.value = v.data
+    undoStack.value = []
+    redoStack.value = []
+    validation.value = null
+    selected.value = null
+    batchIds.value = []
+    await nextTick()
+    mapRef.value?.fit()
+    setTimeout(() => mapRef.value?.fit(), 320)
+  } catch (e) {
+    toastError('地图草稿加载失败', e)
   }
-  draft.value = graph
-  draftVersion.value = graph.draftVersion || 0
-  savedJson.value = JSON.stringify(graph)
-  versions.value = v.data
-  undoStack.value = []
-  redoStack.value = []
-  validation.value = null
-  selected.value = null
-  batchIds.value = []
-  await nextTick()
-  mapRef.value?.fit()
-  setTimeout(() => mapRef.value?.fit(), 320)
 }
 
 /* ---------------- 撤销 / 重做 ---------------- */
@@ -305,38 +301,37 @@ function updateArea (key, value) {
 }
 
 /* ---------------- 校验 ---------------- */
+function normalizeIssue (i, kind) {
+  const legacy = /^MAP-(\d{3})$/.exec(i.code || '')
+  let code = i.code
+  if (legacy) {
+    const n = legacy[1].slice(-2)
+    code = kind === 'blocking' ? `MAP-E${n}` : `MAP-W${n}`
+  }
+  if (!/^MAP-[EW]\d{2}$/.test(code || '')) code = kind === 'blocking' ? 'MAP-E00' : 'MAP-W00'
+  const targetType = i.targetType || i.target?.type || ''
+  const targetId = i.targetId || i.target?.id || ''
+  return { ...i, code, kind, targetType, targetId, target: { type: targetType, id: targetId } }
+}
+
 async function runValidate () {
   validating.value = true
   tab.value = 'validation'
   try {
     const res = await api.validateMap(app.mapId, draft.value)
-    validation.value = res.data
-    pushToast({ kind: blockingCount.value ? 'err' : 'ok', title: '静态校验完成', message: `阻断 ${res.data.blocking.length} · 警告 ${res.data.warnings.length} · 耗时 ${res.data.costMs}ms（判据 ≤10s）`, meta: `scanned ${res.data.scanned.stations} 站点 / ${res.data.scanned.edges} 边` })
+    const d = res.data
+    validation.value = {
+      ...d,
+      blocking: (d.blocking || []).map(x => normalizeIssue(x, 'blocking')),
+      warnings: (d.warnings || []).map(x => normalizeIssue(x, 'warning'))
+    }
+    pushToast({ kind: blockingCount.value ? 'err' : 'ok', title: '静态校验完成', message: `阻断 ${blockingCount.value} · 警告 ${warningCount.value} · 耗时 ${d.costMs || 0}ms（判据 ≤10s）`, meta: `MAP-E/W 编码 · 扫描 ${d.scanned?.stations || 0} 站点 / ${d.scanned?.edges || 0} 边` })
+  } catch (e) {
+    toastError('静态校验失败', e)
   } finally { validating.value = false }
 }
-function autoFix () {
-  pushUndo()
-  const deg = new Map()
-  draft.value.edges.forEach(e => {
-    deg.set(e.fromStation, (deg.get(e.fromStation) || 0) + 1)
-    deg.set(e.toStation, (deg.get(e.toStation) || 0) + 1)
-  })
-  const seen = new Set()
-  const drop = new Set()
-  draft.value.stations.forEach(s => {
-    if (!deg.get(s.stationId)) drop.add(s.stationId)
-    const key = `${s.floorId}:${s.x}:${s.y}`
-    if (seen.has(key)) drop.add(s.stationId)
-    else seen.add(key)
-  })
-  draft.value.stations = draft.value.stations.filter(s => !drop.has(s.stationId))
-  draft.value.edges = draft.value.edges.filter(e => !drop.has(e.fromStation) && !drop.has(e.toStation))
-  draft.value.locations = draft.value.locations.filter(l => !drop.has(l.stationId))
-  draft.value.areas.forEach(a => { if (!a.capacity) a.capacity = 20 })
-  pushToast({ kind: 'ok', title: '已修复演示阻断项', message: `移除 ${drop.size} 个孤立/重坐标站点，补齐区域容量；请重新校验`, meta: '可撤销（Ctrl+Z / 撤销按钮）' })
-  runValidate()
-}
-function locate (issue) {  const target = issue.target
+function locate (issue) {
+  const target = issue.target || {}
   if (issue.floorId) app.floorId = issue.floorId
   selected.value = { type: target.type, id: target.id }
   tab.value = 'props'
@@ -361,14 +356,25 @@ function locate (issue) {  const target = issue.target
 }
 
 /* ---------------- 发布 / 版本 ---------------- */
-function openPublish () {
-  if (!validation.value) { pushToast({ kind: 'warn', title: '请先执行静态校验', message: '发布前置条件：校验通过（MAP-003 判据 2）' }); runValidate(); return }
-  if (blockingCount.value) { pushToast({ kind: 'err', title: '存在阻断问题，禁止发布', message: `阻断 ${blockingCount.value} 项，请先在“校验”页定位修复` }); tab.value = 'validation'; return }
+async function openPublish () {
+  if (!validation.value) {
+    await runValidate()
+  }
+  if (!validation.value) return
+  if (blockingCount.value) {
+    pushToast({ kind: 'err', title: '存在阻断问题，禁止发布', message: `阻断 ${blockingCount.value} 项，请先在“校验”页定位修复` })
+    tab.value = 'validation'
+    return
+  }
   versionNote.value = ''
   forcePublish.value = false
   publishDialog.value = true
 }
 async function doPublish () {
+  if (dirty.value && !validation.value) {
+    pushToast({ kind: 'warn', title: '草稿已变更', message: '发布前请重新执行静态校验' })
+    return
+  }
   publishing.value = true
   try {
     const res = await api.publishMap(app.mapId, { versionNote: versionNote.value, force: forcePublish.value, graph: draft.value })
@@ -384,7 +390,19 @@ async function doPublish () {
     validation.value = null
     pushToast({ kind: 'ok', title: `地图已发布 v${res.data.versionNo}`, message: `受影响车辆 ${res.data.affectedVehicles} 台 · 任务 ${res.data.affectedTasks} 条 · ≤3s 生效`, meta: 'map.published → rcs-sched 热切换 + audit_log' })
   } catch (e) {
-    pushToast({ kind: 'err', title: '发布失败', message: e.message, meta: e.code })
+    if (e.code === 'RCS-3005' || (e.code === 'RCS-3002' && /警告/.test(e.message || ''))) {
+      const n = e.detail?.warnings?.length || warningCount.value
+      pushToast({
+        kind: 'warn',
+        title: `存在 ${n} 条警告，需确认后发布`,
+        message: '勾选“已逐条确认警告”后以 force=true 重新提交；阻断级不可强制（RCS-3005）',
+        meta: e.code === 'RCS-3005' ? 'RCS-3005' : '当前后端复用 RCS-3002（待 C-04 联调）'
+      })
+    } else if (e.code === 'RCS-3003') {
+      pushToast({ kind: 'err', title: '存在阻断问题，禁止发布', message: e.message, meta: 'RCS-3003 · detail.blocking[]' })
+    } else {
+      toastError('发布失败', e)
+    }
   } finally { publishing.value = false }
 }
 function askRollback (v) {
@@ -400,17 +418,21 @@ function askRollback (v) {
         confirm.value.open = false
         pushToast({ kind: 'ok', title: `已回滚到 v${v.versionNo}`, message: '调度核心已切换快照，受影响车辆 9 台已重规划', meta: 'audit_log 已写入' })
       } catch (e) {
-        pushToast({ kind: 'err', title: '回滚失败', message: e.message })
+        toastError('回滚失败', e)
       }
     }
   }
 }
 async function saveDraft () {
-  const res = await api.saveMapDraft(app.mapId, draft.value)
-  draftVersion.value = res.data.draftVersion
-  draft.value.draftVersion = res.data.draftVersion
-  savedJson.value = JSON.stringify(draft.value)
-  pushToast({ kind: 'ok', title: '草稿已保存', message: `draftVersion=${res.data.draftVersion} · 运行版本 v${currentVersion.value} 不受影响`, meta: 'PUT /maps/{id}/graph（乐观锁）' })
+  try {
+    const res = await api.saveMapDraft(app.mapId, draft.value)
+    draftVersion.value = res.data.draftVersion
+    draft.value.draftVersion = res.data.draftVersion
+    savedJson.value = JSON.stringify(draft.value)
+    pushToast({ kind: 'ok', title: '草稿已保存', message: `draftVersion=${res.data.draftVersion} · 运行版本 v${currentVersion.value} 不受影响`, meta: 'PUT /maps/{id}/graph（乐观锁）' })
+  } catch (e) {
+    toastError('保存草稿失败', e)
+  }
 }
 function exitEdit () {
   if (!dirty.value) { router.push('/monitor'); return }
@@ -561,21 +583,21 @@ const issues = computed(() => validation.value ? [...validation.value.blocking.m
                     <label>归属区域</label>
                     <select v-model="batchArea" class="select">
                       <option value="">不修改</option>
-                      <option v-for="a in ['A1','A2','A3']" :key="a" :value="a">{{ a }}</option>
+                      <option v-for="a in draft.areas.filter(x => x.floorId === app.floorId)" :key="a.areaId" :value="a.areaId">{{ a.areaId }} · {{ a.name }}</option>
                     </select>
                   </div>
                   <div class="field">
                     <label>站点类型</label>
                     <select v-model="batchType" class="select">
                       <option value="">不修改</option>
-                      <option v-for="t in ['normal','buffer','standby','safe_park','handover']" :key="t" :value="t">{{ t }} · {{ cn('stationType', t) }}</option>
+                      <option v-for="t in ENUMS.stationType" :key="t" :value="t">{{ t }} · {{ cn('stationType', t) }}</option>
                     </select>
                   </div>
                   <div class="field">
-                    <label>默认通行车型（写入 attrs）</label>
+                    <label>默认通行车型</label>
                     <select v-model="batchVehicle" class="select">
                       <option value="">不修改</option>
-                      <option v-for="t in ['LIFT-1500','TUG-800','TOW-3000']" :key="t" :value="t">{{ t }}</option>
+                      <option v-for="t in VEHICLE_TYPES" :key="t.code" :value="t.code">{{ t.code }} · {{ t.name }}</option>
                     </select>
                   </div>
                   <button class="btn primary sm" @click="applyBatch">应用批量修改</button>
@@ -638,7 +660,7 @@ const issues = computed(() => validation.value ? [...validation.value.blocking.m
                   <div class="field"><label>代价权重</label><input class="input" type="number" step="0.1" :value="selectedEdge.costWeight" @change="updateEdge('costWeight', Number($event.target.value))" /></div>
                   <div class="full"><div class="k">通行车型 allowedVehicleTypes（MAP-011）</div>
                     <div class="flex wrap" style="gap:4px; margin-top:4px">
-                      <button v-for="t in ['LIFT-1500', 'TUG-800', 'TOW-3000']" :key="t" class="btn sm" :class="{ on: (selectedEdge.allowedVehicleTypes || []).includes(t) }" @click="updateEdge('allowedVehicleTypes', toggleAllowed(selectedEdge, t))">{{ t }}</button>
+                      <button v-for="t in VEHICLE_TYPES" :key="t.code" class="btn sm" :class="{ on: (selectedEdge.allowedVehicleTypes || []).includes(t.code) }" @click="updateEdge('allowedVehicleTypes', toggleAllowed(selectedEdge, t.code))">{{ t.code }}</button>
                       <span class="micro">空 = 全部车型</span>
                     </div>
                   </div>
@@ -676,7 +698,6 @@ const issues = computed(() => validation.value ? [...validation.value.blocking.m
               <div class="flex" style="justify-content:space-between">
                 <span class="micro">阻断 {{ blockingCount }} · 警告 {{ warningCount }}</span>
                 <span class="flex" style="gap:4px">
-                  <button v-if="blockingCount" class="btn sm" @click="autoFix">修复演示阻断项</button>
                   <button class="btn sm" :disabled="validating" @click="runValidate">
                     <span v-if="validating" class="spin" />重新校验
                   </button>
@@ -793,26 +814,33 @@ const issues = computed(() => validation.value ? [...validation.value.blocking.m
         <div><div class="k">受影响任务</div><div class="v mono">{{ publishResult.affectedTasks }}</div></div>
         <div class="full"><div class="k">校验结果</div><div class="v mono">阻断 {{ publishResult.validation.blocking }} · 警告 {{ publishResult.validation.warnings }}</div></div>
       </div>
-      <div class="sec-title">受影响车辆</div>
-      <div class="tbl-wrap" style="max-height:250px">
-        <table class="tbl">
-          <thead><tr><th>车辆</th><th>楼层</th><th>处理结果</th><th>说明</th></tr></thead>
-          <tbody>
-            <tr v-for="v in publishResult.affected.vehicles" :key="v.code" style="cursor:default">
-              <td class="mono strong">{{ v.code }}</td>
-              <td class="mono">{{ v.floorId }}F · {{ v.areaId }}</td>
-              <td><span class="chip" :class="v.result === 'replanned' ? 'green' : 'amber'">{{ v.result }}</span></td>
-              <td class="fs11">{{ v.detail }}</td>
-            </tr>
-          </tbody>
-        </table>
+      <div class="sec-title">受影响范围 <span class="right mono-xs">C-04：affected 明细 + 兼容计数</span></div>
+      <div class="kv">
+        <div><div class="k">受影响车辆</div><div class="v mono">{{ publishResult.affectedVehicles }} 台</div></div>
+        <div><div class="k">受影响任务</div><div class="v mono">{{ publishResult.affectedTasks }} 条</div></div>
       </div>
-      <div class="sec-title">受影响任务</div>
-      <div v-for="t in publishResult.affected.tasks" :key="t.id" class="issue" style="cursor:default">
-        <span class="code mono">{{ t.result === 'failed' ? 'FAILED' : 'REBIND' }}</span>
-        <div class="grow">
-          <div class="mono" style="font-size:11px">{{ t.extTaskId }}</div>
-          <div class="mono-xs">{{ t.reason }}</div>
+      <template v-if="publishResult.affected?.vehicles?.length">
+        <div class="sec-title">车辆处理明细</div>
+        <div v-for="v in publishResult.affected.vehicles" :key="v.vehicleId || v.code" class="issue" style="cursor:default">
+          <span class="code mono">{{ v.code }}</span>
+          <div class="grow"><div class="mono-xs">{{ v.reason }}</div></div>
+        </div>
+      </template>
+      <template v-if="publishResult.affected?.tasks?.length">
+        <div class="sec-title">任务处理明细</div>
+        <div v-for="t in publishResult.affected.tasks" :key="t.taskId" class="issue" style="cursor:default">
+          <span class="code mono">{{ (t.action || '').toUpperCase() }}</span>
+          <div class="grow">
+            <div class="mono" style="font-size:11px">{{ t.extTaskId }}</div>
+            <div class="mono-xs">{{ t.reason }}</div>
+          </div>
+        </div>
+      </template>
+      <div v-if="!publishResult.affected?.vehicles && !publishResult.affected?.tasks" class="warn-box">
+        <Glyph name="info" :size="14" />
+        <div>
+          调度核心将在 ≤3s 内热切换：受影响车辆就地待命或按策略重规划；引用被删站点的未完成任务标记 failed 并给出原因（MAP-009）。
+          当前后端尚未返回 `affected.vehicles[]/tasks[]` 明细（C-04 待联调），暂展示数量。
         </div>
       </div>
       <div class="micro">发布事件：map.published → rcs-sched 热切换 → rt:stream 推送前端；审计已写入 map.publish。</div>

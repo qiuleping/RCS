@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import Drawer from '../components/Drawer.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -8,7 +8,7 @@ import Glyph from '../components/Glyph.vue'
 import { api } from '../live/api'
 import { dataset } from '../live/data'
 import { ENUMS, CN } from '../live/maps'
-import { app, currentMap, fmt, fmtMs, ago, pushToast, cn, csvDownload, dayStart } from '../store'
+import { app, currentMap, fmt, fmtMs, ago, pushToast, toastError, cn, csvDownload, saveBlob, dayStart } from '../store'
 import { rt } from '../live/realtime'
 
 const router = useRouter()
@@ -32,6 +32,8 @@ const filters = ref({
   from: dayStart(13).slice(0, 16),
   to: dayStart(-1).slice(0, 16)
 })
+let keywordTimer = null
+let liveTimer = null
 
 const counts = computed(() => {
   void rt.revision
@@ -48,6 +50,14 @@ const criticalList = computed(() => {
   return dataset.alarms.filter(a => a.mapId === app.mapId && a.status === 'active' && a.level === 'critical')
 })
 const activeRules = computed(() => rules.value.filter(r => r.isEnabled).length)
+const detailRule = computed(() => detail.value?.rule || rules.value.find(r => r.id === detail.value?.ruleId) || null)
+const detailLogs = computed(() => detail.value?.logs || [])
+const detailNotify = computed(() => detail.value?.notify || [])
+const detailText = computed(() => {
+  const d = detail.value?.detail
+  if (!d) return '—'
+  return typeof d === 'string' ? d : JSON.stringify(d, null, 2)
+})
 
 function isoLocal (v) { return v && v.length === 16 ? `${v}:00+08:00` : v }
 
@@ -62,7 +72,8 @@ async function load () {
       keyword: filters.value.keyword || undefined,
       from: isoLocal(filters.value.from)
     })
-    rows.value = res.data
+    const to = filters.value.to ? new Date(isoLocal(filters.value.to)).getTime() : 0
+    rows.value = to ? res.data.filter(a => new Date(a.lastAt).getTime() <= to) : res.data
   } finally { loading.value = false }
 }
 async function loadRules () {
@@ -70,13 +81,19 @@ async function loadRules () {
   rules.value = res.data
 }
 onMounted(async () => { await Promise.all([load(), loadRules()]) })
-watch(() => [app.mapId, filters.value.level.slice(), filters.value.status.slice(), filters.value.objectType], load)
-watch(() => filters.value.keyword, () => { setTimeout(load, 250) })
-let liveTimer = null
+watch(() => [app.mapId, filters.value.level.slice(), filters.value.status.slice(), filters.value.objectType, filters.value.from, filters.value.to], load)
+watch(() => filters.value.keyword, () => {
+  clearTimeout(keywordTimer)
+  keywordTimer = setTimeout(load, 280)
+})
 watch(() => rt.revision, () => {
   clearTimeout(liveTimer)
-  liveTimer = setTimeout(load, 900)
+  liveTimer = setTimeout(() => {
+    load()
+    if (detail.value) refreshDetail().catch(() => {})
+  }, 900)
 })
+onBeforeUnmount(() => { clearTimeout(keywordTimer); clearTimeout(liveTimer) })
 
 function toggle (group, value) {
   const arr = filters.value[group]
@@ -90,6 +107,7 @@ function openDetail (a) {
   detail.value = a
   reason.value = ''
   suppressMin.value = 30
+  void refreshDetail().catch(e => toastError('告警详情加载失败', e))
 }
 async function refreshDetail () {
   if (!detail.value) return
@@ -98,6 +116,7 @@ async function refreshDetail () {
   await load()
 }
 function askAck (a) {
+  reason.value = ''
   dialog.value = {
     open: true, kind: 'warn', title: '确认告警', confirmText: '确认',
     text: `确认后告警状态置为 acked，记录操作人与时间（NET-005）。若已确认，可继续关闭并填写处理原因。`,
@@ -105,12 +124,12 @@ function askAck (a) {
     action: async () => {
       busy.value = true
       try {
-        await api.ackAlarm(a.id)
+        await api.ackAlarm(a.id, reason.value.trim())
         await refreshDetail()
         dialog.value.open = false
-        pushToast({ kind: 'ok', title: '告警已确认', message: `${a.title} · ackedBy=${'ops.wang'}`, meta: 'alarm_event(action=ack)' })
+        pushToast({ kind: 'ok', title: '告警已确认', message: `${a.title} · ackedBy=系统当前用户`, meta: 'alarm_event(action=ack) · 幂等' })
       } catch (e) {
-        pushToast({ kind: 'err', title: '操作失败', message: e.message, meta: e.code })
+        toastError('操作失败', e)
       } finally { busy.value = false }
     }
   }
@@ -122,7 +141,7 @@ function askClose (a) {
     text: `关闭后写入 closedBy / closedAt / closeReason，告警事件不可再变更（NET-005）。`,
     needReason: true,
     action: async () => {
-      if (!reason.value.trim()) { pushToast({ kind: 'warn', title: '请填写关闭原因' }); return }
+      if (reason.value.trim().length < 2) { pushToast({ kind: 'warn', title: '请填写关闭原因', message: '关闭告警原因至少 2 个字符（RCS-1003）' }); return }
       busy.value = true
       try {
         await api.closeAlarm(a.id, reason.value)
@@ -130,59 +149,119 @@ function askClose (a) {
         dialog.value.open = false
         pushToast({ kind: 'ok', title: '告警已关闭', message: reason.value, meta: 'alarm_event(action=close) · audit_log' })
       } catch (e) {
-        pushToast({ kind: 'err', title: '操作失败', message: e.message, meta: e.code })
+        toastError('操作失败', e)
       } finally { busy.value = false }
     }
   }
 }
 function askSuppress (a) {
+  reason.value = ''
   dialog.value = {
     open: true, kind: 'warn', title: '屏蔽告警', confirmText: '屏蔽',
-    text: `屏蔽窗口内不产生新告警，但仍记录原始事件；到期自动失效（NET-005 判据 2）。`,
-    needReason: false,
+    text: `屏蔽窗口内不产生新告警，但仍记录原始事件；到期由 rcs-worker 恢复 active（NET-005 判据 2）。durationSec 范围 60–86400。`,
+    needReason: true,
     action: async () => {
+      const minutes = Math.min(1440, Math.max(1, Number(suppressMin.value) || 30))
+      if (!reason.value.trim()) { pushToast({ kind: 'warn', title: '请填写屏蔽原因' }); return }
       busy.value = true
       try {
-        await api.suppressAlarm(a.id, suppressMin.value * 60)
+        const res = await api.suppressAlarm(a.id, minutes * 60, reason.value.trim())
         await refreshDetail()
         dialog.value.open = false
-        pushToast({ kind: 'ok', title: '告警已屏蔽', message: `${suppressMin.value} 分钟内同类事件不再告警`, meta: 'rule.suppress_sec 生效' })
+        pushToast({ kind: 'ok', title: '告警已屏蔽', message: `${minutes} 分钟 · 至 ${res.data?.suppressedUntil || '规则窗口到期'}`, meta: 'alarm_event(action=suppress) · audit_log' })
+      } catch (e) {
+        if (e.status === 404 || e.status === 405) {
+          pushToast({ kind: 'warn', title: '屏蔽接口待联调', message: '后端尚未实现 POST /alarms/{id}/suppress（C-02，附录 B.2）', meta: e.code })
+        } else {
+          toastError('屏蔽失败', e)
+        }
       } finally { busy.value = false }
     }
   }
 }
 function jumpDevice (a) {
-  pushToast({ kind: 'info', title: `跳转设备 ${a.objectId}`, message: `在实时监控中定位 ${cn('agvStatus', 'work')} 对象；跨页面定位通过 mapId + objectId 传递`, meta: 'router.push(/monitor) + 选中态' })
+  app.focusObject = { type: a.objectType, objectType: a.objectType, id: a.objectId, objectId: a.objectId }
+  app.alarmFocusId = a.id
+  pushToast({ kind: 'info', title: `定位设备 ${a.objectId}`, message: `已跳转实时监控并选中 ${a.objectType}:${a.objectId}（NET-006 / A6）`, meta: 'router.push(/monitor) + focusObject' })
   router.push('/monitor')
 }
-async function retryNotify (a, ch) {
+async function retryNotify (a, n) {
   try {
-    await api.retryNotify(a.id, ch)
+    await api.notifyAlarm(a.id, [n.channelId || n.channel], '人工补发')
     await refreshDetail()
-    pushToast({ kind: 'ok', title: '通知已重发成功', message: `${ch} · attempts+1`, meta: 'POST /alarms/{id}/notify' })
+    pushToast({ kind: 'ok', title: '通知已重发', message: `${n.channelName || n.channelId} · 已写入 notify_record`, meta: 'POST /alarms/{id}/notify' })
   } catch (e) {
-    pushToast({ kind: 'err', title: '重发失败', message: e.message })
+    if (e.status === 404 || e.status === 405) {
+      pushToast({ kind: 'warn', title: '通知重发接口待联调', message: '后端尚未实现 POST /alarms/{id}/notify（C-02）', meta: e.code })
+    } else {
+      toastError('重发失败', e)
+    }
   }
 }
-function exportCsv () {
+
+function localExport () {
   const header = ['告警ID', '等级', '标题', '对象类型', '对象ID', '关联任务', '状态', '次数', '首次发生', '最近发生', '确认人', '关闭人', '关闭原因']
   const data = rows.value.map(a => [a.id, a.level, a.title, a.objectType, a.objectId, a.taskId || '', a.status, a.count, a.firstAt, a.lastAt, a.ackedBy || '', a.closedBy || '', a.closeReason || ''])
-  const n = csvDownload(`alarms_${app.mapId}_${Date.now()}.csv`, [header, ...data])
-  pushToast({ kind: 'ok', title: '历史告警已导出', message: `${n} 行 · 含时间与处理人（UI-007 判据 3）` })
+  return csvDownload(`alarms_${app.mapId}_${Date.now()}.csv`, [header, ...data])
+}
+async function exportCsv () {
+  if (!filters.value.from || !filters.value.to) {
+    pushToast({ kind: 'warn', title: '请选择完整时间范围', message: '导出要求 from/to 必填，最大 90 天（C-13）' })
+    return
+  }
+  try {
+    const res = await api.exportAlarms({
+      mapId: app.mapId,
+      level: filters.value.level, status: filters.value.status,
+      objectType: filters.value.objectType || undefined,
+      keyword: filters.value.keyword || undefined,
+      from: isoLocal(filters.value.from), to: isoLocal(filters.value.to)
+    })
+    saveBlob(res.blob, res.filename || `alarms-${filters.value.from}-${filters.value.to}.csv`)
+    pushToast({ kind: 'ok', title: '历史告警已导出', message: '服务端 CSV（UTF-8 BOM，≤5 万行）', meta: 'GET /alarms/export' })
+  } catch (e) {
+    if (e.code === 'RCS-4002') {
+      pushToast({ kind: 'err', title: '导出范围超限', message: '时间范围 >90 天或行数 >5 万，请缩小筛选范围', meta: e.code })
+      return
+    }
+    if (e.status === 404 || e.status === 405 || e.status === 500 || e.code === 'RCS-9001') {
+      const n = localExport()
+      pushToast({
+        kind: 'warn',
+        title: '服务端导出不可用，已本地导出',
+        message: `${n} 行 · 当前 BFF 未实现 GET /alarms/export（请求被 /alarms/{id} 捕获）`,
+        meta: `C-13 待联调 · ${e.code || e.status}`
+      })
+    } else {
+      toastError('导出失败', e)
+    }
+  }
 }
 function editRule (r) {
   ruleEdit.value = JSON.parse(JSON.stringify(r))
+  if (!Array.isArray(ruleEdit.value.channels)) ruleEdit.value.channels = []
   ruleError.value = ''
 }
 async function saveRule () {
+  const r = ruleEdit.value
+  const patch = {
+    level: r.level,
+    threshold: Number(r.threshold),
+    durationSec: Number(r.durationSec),
+    suppressSec: Number(r.suppressSec),
+    escalateSec: r.escalateSec === '' || r.escalateSec === null ? null : Number(r.escalateSec),
+    isEnabled: !!r.isEnabled,
+    channels: [...(r.channels || [])]
+  }
+  if (!patch.channels.length) { ruleError.value = '至少选择一个通知渠道'; return }
   try {
-    await api.updateRule(ruleEdit.value.id, ruleEdit.value)
+    await api.updateRule(r.id, patch)
     ruleEdit.value = null
     await loadRules()
     pushToast({ kind: 'ok', title: '规则已保存并立即生效', message: '阈值 / 抑制窗口 / 等级 / 通知渠道已更新', meta: 'PATCH /api/v1/alarm-rules/{id}' })
   } catch (e) {
     ruleError.value = e.message
-    pushToast({ kind: 'err', title: '保存失败', message: e.message, meta: e.code })
+    toastError('保存失败', e)
   }
 }
 const levelRows = computed(() => rows.value)
@@ -347,51 +426,67 @@ const objectTypes = ['vehicle', 'elevator', 'door', 'charger', 'conveyor', 'task
         <StatusPill :value="detail.status" group="alarmStatus" />
       </template>
 
-      <div class="fs12 dim">{{ detail.detail }}</div>
+      <pre class="code detail-code">{{ detailText }}</pre>
       <div class="kv">
         <div><div class="k">对象</div><div class="v mono">{{ detail.objectType }} · {{ detail.objectId }}</div></div>
         <div><div class="k">关联任务</div><div class="v mono">{{ detail.taskId ? detail.taskId.slice(0, 12) + '…' : '—' }}</div></div>
         <div><div class="k">首次发生</div><div class="v mono">{{ fmtMs(detail.firstAt) }}</div></div>
         <div><div class="k">最近发生</div><div class="v mono">{{ fmtMs(detail.lastAt) }}</div></div>
         <div><div class="k">发生次数</div><div class="v mono">{{ detail.count }}</div></div>
-        <div><div class="k">规则</div><div class="v mono">{{ detail.ruleId || '—' }}</div></div>
+        <div><div class="k">规则</div><div class="v mono">{{ detailRule?.code || detail.ruleId || '—' }}</div></div>
         <div><div class="k">确认人</div><div class="v mono">{{ detail.ackedBy || '—' }} {{ detail.ackedAt ? '· ' + fmt(detail.ackedAt) : '' }}</div></div>
         <div><div class="k">关闭人</div><div class="v mono">{{ detail.closedBy || '—' }} {{ detail.closedAt ? '· ' + fmt(detail.closedAt) : '' }}</div></div>
+        <div v-if="detail.suppressedUntil" class="full"><div class="k">屏蔽至</div><div class="v mono">{{ fmtMs(detail.suppressedUntil) }}</div></div>
         <div v-if="detail.closeReason" class="full"><div class="k">关闭原因</div><div class="v">{{ detail.closeReason }}</div></div>
       </div>
 
-      <div class="sec-title">通知记录 <span class="right mono-xs">NET-004 · 失败可手动重发</span></div>
-      <div v-for="n in detail.notify" :key="n.channel" class="notify-row">
-        <span class="chip mono">{{ n.channel }}</span>
+      <div class="sec-title">触发规则 <span class="right mono-xs">detail.rule · alarm_rule</span></div>
+      <div v-if="detailRule" class="kv">
+        <div><div class="k">规则</div><div class="v mono">{{ detailRule.code }} · {{ detailRule.name }}</div></div>
+        <div><div class="k">指标</div><div class="v mono">{{ detailRule.metric }} {{ detailRule.operator }} {{ detailRule.threshold }}</div></div>
+        <div><div class="k">持续 / 抑制</div><div class="v mono">{{ detailRule.durationSec }}s / {{ detailRule.suppressSec }}s</div></div>
+        <div><div class="k">升级</div><div class="v mono">{{ detailRule.escalateSec ? detailRule.escalateSec + 's' : '不升级' }}</div></div>
+      </div>
+      <div v-else class="empty" style="padding:10px">规则已删除或详情未返回 rule（C-03 待联调）</div>
+
+      <div class="sec-title">通知记录 <span class="right mono-xs">detail.notify · NET-004</span></div>
+      <div v-for="n in detailNotify" :key="n.id || n.channelId || n.channel" class="notify-row">
+        <span class="chip mono">{{ n.channelId || n.channel || '—' }}</span>
+        <span class="fs11">{{ n.channelName || '—' }}</span>
         <StatusPill :value="n.state" group="alarmStatus" :label="{ pending: '待发送', sent: '已发送', failed: '失败' }[n.state]" :dot="false" />
         <span class="mono-xs">attempts={{ n.attempts }}</span>
         <span v-if="n.lastError" class="mono-xs" style="color:#f0a49a">{{ n.lastError }}</span>
-        <button class="btn sm right" @click="retryNotify(detail, n.channel)">重发</button>
+        <button class="btn sm right" @click="retryNotify(detail, n)">重发</button>
       </div>
+      <div v-if="!detailNotify.length" class="empty" style="padding:10px">暂无通知记录（后端 C-03 三段待联调）</div>
 
-      <div class="sec-title">生命周期 <span class="right mono-xs">raise / notify / ack / close / suppress</span></div>
+      <div class="sec-title">生命周期 <span class="right mono-xs">detail.logs · raise / notify / ack / close / suppress</span></div>
       <div class="timeline">
-        <div v-for="(ev, i) in detail.logs" :key="i" class="tl-item" :class="{ 'is-current': i === detail.logs.length - 1 }">
+        <div v-for="(ev, i) in detailLogs" :key="ev.id || i" class="tl-item" :class="{ 'is-current': i === 0 }">
           <span class="seq mono">{{ String(i + 1).padStart(2, '0') }}</span>
           <span class="rail-dot"><i /></span>
           <div class="tl-body">
             <div class="line">
               <b class="mono" style="font-size:11px">{{ ev.action }}</b>
-              <span class="chip">{{ ev.operator }}</span>
+              <span class="chip">{{ ev.operator || 'system' }}</span>
               <span v-if="ev.detail" class="mono-xs">{{ JSON.stringify(ev.detail) }}</span>
             </div>
             <div class="meta"><span>{{ fmtMs(ev.at) }}</span></div>
           </div>
         </div>
       </div>
+      <div v-if="!detailLogs.length" class="empty" style="padding:10px">暂无生命周期事件（后端 C-03 三段待联调）</div>
 
       <div class="warn-box" v-if="detail.level === 'critical' && detail.status === 'active'">
         <Glyph name="alarm" :size="14" /> 严重告警：页面持续显著提示，普通用户不可关闭；需 ops 角色处理并填写关闭原因。
       </div>
 
       <template #footer>
+        <select v-model.number="suppressMin" class="select" style="width:78px">
+          <option :value="5">5min</option><option :value="30">30min</option><option :value="60">60min</option><option :value="1440">24h</option>
+        </select>
         <button class="btn sm" :disabled="detail.status === 'closed'" @click="askAck(detail)">一键确认</button>
-        <button class="btn sm" :disabled="detail.status === 'closed'" @click="askSuppress(detail)">屏蔽 {{ suppressMin }}min</button>
+        <button class="btn sm" :disabled="detail.status === 'closed'" @click="askSuppress(detail)">屏蔽</button>
         <button class="btn sm" @click="jumpDevice(detail)">跳转设备</button>
         <button class="btn sm danger right" :disabled="detail.status === 'closed'" @click="askClose(detail)">关闭告警</button>
       </template>
@@ -458,5 +553,6 @@ const objectTypes = ['vehicle', 'elevator', 'door', 'charger', 'conveyor', 'task
   max-height: 74%; overflow: auto;
 }
 .notify-row { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line-soft); padding: 5px 8px; margin-bottom: 5px; }
+.detail-code { max-height: 130px; overflow: auto; margin: 6px 0; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 </style>

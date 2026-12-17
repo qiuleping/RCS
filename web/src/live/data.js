@@ -9,6 +9,8 @@ export const dataset = reactive({
   vehicles: [],
   tasks: [],
   alarms: [],
+  resources: [],
+  elevators: [],
   overview: null,
   ready: false
 })
@@ -52,6 +54,26 @@ export function mergeAlarms (list) {
     else { dataset.alarms.unshift(a); byId.set(a.id, a) }
   })
   indexBy(alarmsById, list)
+}
+
+export function mergeResources (list) {
+  const byId = new Map(dataset.resources.map(r => [r.id, r]))
+  list.forEach(r => {
+    if (!r?.id) return
+    const cur = byId.get(r.id)
+    if (cur) Object.assign(cur, r)
+    else { dataset.resources.push(r); byId.set(r.id, r) }
+  })
+}
+
+export function mergeElevators (list) {
+  const byId = new Map(dataset.elevators.map(e => [e.id, e]))
+  list.forEach(e => {
+    if (!e?.id) return
+    const cur = byId.get(e.id)
+    if (cur) Object.assign(cur, e)
+    else { dataset.elevators.push(e); byId.set(e.id, e) }
+  })
 }
 
 export function tasksOf (mapId) { return dataset.tasks.filter(t => t.mapId === mapId) }

@@ -13,13 +13,16 @@ export const ENUMS = reactive({
   taskType: [],
   priority: [],
   agvStatus: [],
-  locationStatus: ['free', 'occupied', 'locked'],
+  locationStatus: ['free', 'occupied'],
   areaState: [],
   alarmLevel: [],
   alarmStatus: [],
   elevatorPhase: [],
+  elevatorCommState: ['online', 'offline', 'fault'],
   roadClass: ['main', 'branch'],
-  stationType: []
+  stationType: [],
+  resourceType: [],
+  resourceAction: ['free', 'occupied', 'lock', 'release']
 })
 
 export const CN = reactive({
@@ -67,7 +70,22 @@ export async function loadDict () {
   })))
   replaceArray(SCENES, (d.scenes || []).map(s => ({ ...s, extClients: s.extClients || [] })))
   replaceArray(VEHICLE_TYPES, d.vehicleTypes || [])
-  Object.assign(ENUMS, d.enums || {})
+  const enums = d.enums || {}
+  // 契约 4.2.11 / C-09：对象键为字典名，值为 [{value,label,order}]；同时兼容旧后端的字符串数组。
+  Object.keys(enums).forEach(key => {
+    const raw = Array.isArray(enums[key]) ? enums[key] : []
+    if (raw.length && typeof raw[0] === 'object') {
+      if (!CN[key] || typeof CN[key] !== 'object') CN[key] = {}
+      raw.sort((a, b) => (a.order || 0) - (b.order || 0))
+      raw.forEach(item => { if (item?.value !== undefined) CN[key][item.value] = item.label || item.value })
+      enums[key] = raw.map(item => item.value)
+    }
+  })
+  // 契约 8.2：locked 为内部状态不对外，字典不接受该值（I-05）。
+  if (Array.isArray(enums.locationStatus)) {
+    enums.locationStatus = enums.locationStatus.filter(v => v !== 'locked')
+  }
+  Object.assign(ENUMS, enums)
   Object.assign(CN, d.cn || {})
   return d
 }

@@ -27,6 +27,12 @@ let H = 500
 let dpr = 1
 let raf = 0
 let ro = null
+// 静态图层离屏缓存：网格/区域/边/站点/库位/电梯只在视图或图变化时重绘，
+// 每帧仅叠加车辆/拥堵/选中/HUD，保证 500 车场景的帧率稳定（UI-002 判据 1）。
+const staticLayer = document.createElement('canvas')
+let staticCtx = null
+let staticKey = ''
+const perfSamples = []
 
 const view = { scale: 6, tx: 40, ty: 40 }
 const pointer = { x: 0, y: 0, down: false, panning: false, dragging: null, box: null, moved: false, startX: 0, startY: 0 }
@@ -38,11 +44,13 @@ const fps = ref(0)
 const zoomLabel = ref(6)
 
 const stationsOfFloor = computed(() => props.graph.stations.filter(s => s.floorId === props.floorId))
+const stationById = computed(() => new Map(props.graph.stations.map(s => [s.stationId, s])))
 const edgesOfFloor = computed(() => {
   const ids = new Set(stationsOfFloor.value.map(s => s.stationId))
   return props.graph.edges.filter(e => ids.has(e.fromStation) && ids.has(e.toStation))
 })
 const areasOfFloor = computed(() => props.graph.areas.filter(a => a.floorId === props.floorId))
+const locationsOfFloor = computed(() => props.graph.locations.filter(l => l.floorId === props.floorId))
 const vehiclesOfFloor = computed(() => props.vehicles.filter(v => (v.position?.floorId || 0) === props.floorId))
 
 const COLORS = {
@@ -160,20 +168,55 @@ function distToSegment (px, py, x1, y1, x2, y2) {
 }
 
 /* ---------------- 绘制 ---------------- */
+function staticSignature () {
+  const l = props.layers
+  return [
+    W, H, dpr, props.floorId, view.scale.toFixed(4), view.tx.toFixed(2), view.ty.toFixed(2),
+    props.graph.mapId, props.graph.version, props.graph.draftVersion,
+    stationsOfFloor.value.length, edgesOfFloor.value.length, areasOfFloor.value.length, locationsOfFloor.value.length,
+    l.grid ? 1 : 0, l.areas ? 1 : 0, l.edges ? 1 : 0, l.stations ? 1 : 0, l.locations ? 1 : 0, l.elevators ? 1 : 0,
+    areasOfFloor.value.map(a => a.areaId + a.state).join(','),
+    (props.graph.elevators || []).map(e => e.id + e.state + e.phase + e.currentFloor + e.doorState + e.direction + e.commState).join(',')
+  ].join('|')
+}
+
+function renderStatic () {
+  if (!staticCtx) staticCtx = staticLayer.getContext('2d')
+  staticLayer.width = Math.floor(W * dpr)
+  staticLayer.height = Math.floor(H * dpr)
+  staticCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  const prev = ctx
+  ctx = staticCtx
+  ctx.clearRect(0, 0, W, H)
+  ctx.fillStyle = COLORS.bg
+  ctx.fillRect(0, 0, W, H)
+  if (props.layers.grid) drawGrid()
+  if (props.layers.areas) drawAreas()
+  if (props.layers.edges) drawEdges()
+  if (props.layers.locations) drawLocations()
+  if (props.layers.stations) drawStations()
+  if (props.layers.elevators) drawElevators()
+  ctx = prev
+  staticKey = staticSignature()
+}
+
+let drawMsSum = 0
+let drawMsCount = 0
+
 function draw () {
   if (!ctx) return
+  if (document.hidden) { raf = requestAnimationFrame(draw); return }
+  const t0 = performance.now()
   ctx.clearRect(0, 0, W, H)
   ctx.fillStyle = COLORS.bg
   ctx.fillRect(0, 0, W, H)
 
-  if (props.layers.grid) drawGrid()
-  if (props.layers.areas) drawAreas()
-  if (props.layers.edges) drawEdges()
+  const sig = staticSignature()
+  if (sig !== staticKey) renderStatic()
+  if (staticLayer.width) ctx.drawImage(staticLayer, 0, 0, W, H)
+
   if (props.layers.congestion) drawCongestion()
   if (props.layers.paths && props.selectedVehicleId) drawRoute()
-  if (props.layers.locations) drawLocations()
-  if (props.layers.stations) drawStations()
-  if (props.layers.elevators) drawElevators()
   if (props.layers.vehicles) drawVehicles()
   if (props.layers.alarms) drawAlarms()
   drawSelection()
@@ -182,11 +225,15 @@ function draw () {
   drawHud()
 
   frames++
+  drawMsSum += performance.now() - t0
+  drawMsCount++
   const now = performance.now()
   if (now - lastFpsAt > 600) {
     fps.value = Math.round((frames * 1000) / (now - lastFpsAt))
     frames = 0
     lastFpsAt = now
+    perfSamples.push({ at: Date.now(), fps: fps.value, vehicles: vehiclesOfFloor.value.length })
+    if (perfSamples.length > 240) perfSamples.shift()
     emit('fps', fps.value)
   }
   raf = requestAnimationFrame(draw)
@@ -252,9 +299,10 @@ function drawAreas () {
 }
 
 function drawEdges () {
+  const byId = stationById.value
   edgesOfFloor.value.forEach(e => {
-    const a = props.graph.stations.find(s => s.stationId === e.fromStation)
-    const b = props.graph.stations.find(s => s.stationId === e.toStation)
+    const a = byId.get(e.fromStation)
+    const b = byId.get(e.toStation)
     if (!a || !b) return
     const isSel = props.selected?.type === 'edge' && props.selected.id === e.edgeId
     ctx.strokeStyle = isSel ? COLORS.amber : e.roadClass === 'main' ? COLORS.main : COLORS.branch
@@ -280,11 +328,12 @@ function drawCongestion () {
     counts.set(v._edgeId, (counts.get(v._edgeId) || 0) + 1)
   })
   let shown = 0
+  const byId = stationById.value
   edgesOfFloor.value.forEach(e => {
     const c = counts.get(e.edgeId) || 0
     if (c < 10) return
-    const a = props.graph.stations.find(s => s.stationId === e.fromStation)
-    const b = props.graph.stations.find(s => s.stationId === e.toStation)
+    const a = byId.get(e.fromStation)
+    const b = byId.get(e.toStation)
     if (!a || !b) return
     const level = c >= 16 ? 'high' : 'mid'
     ctx.strokeStyle = level === 'high' ? 'rgba(224,90,78,0.48)' : 'rgba(229,161,58,0.32)'
@@ -367,8 +416,9 @@ function drawStations () {
 }
 
 function drawLocations () {
-  props.graph.locations.filter(l => l.floorId === props.floorId).forEach(l => {
-    const st = props.graph.stations.find(s => s.stationId === l.stationId)
+  const byId = stationById.value
+  locationsOfFloor.value.forEach(l => {
+    const st = byId.get(l.stationId)
     if (!st) return
     const x = sx(st.x); const y = sy(st.y)
     const occ = l.status === 'occupied'
@@ -387,10 +437,11 @@ function drawLocations () {
 
 function drawElevators () {
   const evs = (props.graph.elevators || []).filter(e => e.servedFloors.includes(props.floorId))
+  const byId = stationById.value
   evs.forEach(ev => {
     const hallId = ev.hallStations?.[props.floorId] || ev.hallStation
-    const st = props.graph.stations.find(s => s.stationId === hallId && s.floorId === props.floorId)
-    if (!st) return
+    const st = byId.get(hallId)
+    if (!st || st.floorId !== props.floorId) return
     const x = sx(st.x) + 16; const y = sy(st.y) - 26
     const w = 62; const h = 22
     ctx.fillStyle = 'rgba(18,23,25,0.92)'
@@ -407,43 +458,53 @@ function drawElevators () {
 function drawVehicles () {
   const list = vehiclesOfFloor.value
   const showLabels = list.length <= 40
+  // 按颜色/透明度合并为少量 Path2D 批次，避免 500 车逐台 save/rotate/fill 的调用开销。
+  const groups = new Map()
+  const marks = []
   list.forEach(v => {
-    if (v._rx == null) { v._rx = v.position.x; v._ry = v.position.y }
+    if (v._rx == null) { v._rx = v.position.x; v._ry = v.position.y; v._yaw = v.position.yaw || 0 }
     v._rx += (v.position.x - v._rx) * 0.14
     v._ry += (v.position.y - v._ry) * 0.14
-    const x = sx(v._rx + Math.sin(v._yaw || 0) * (v._lane || 0) * -1)
-    const y = sy(v._ry + Math.cos(v._yaw || 0) * (v._lane || 0))
+    v._yaw = v.position.yaw || 0
+    const x = sx(v._rx + Math.sin(v._yaw) * (v._lane || 0) * -1)
+    const y = sy(v._ry + Math.cos(v._yaw) * (v._lane || 0))
     if (x < -20 || y < -20 || x > W + 20 || y > H + 20) return
     const col = AGV_COLORS[v.status] || COLORS.text
     const isSel = props.selectedVehicleId === v.id
     const isHi = props.highlightVehicles.includes(v.code)
     const hovered = props.mode === 'view' && !pointer.down && Math.hypot(x - pointer.x, y - pointer.y) < 7
-    const r = isSel ? 6.5 : hovered ? 5.2 : 3.2
-    ctx.save()
-    ctx.translate(x, y)
-    ctx.rotate(-(v._yaw || 0))
-    ctx.fillStyle = col
-    ctx.globalAlpha = v.status === 'offline' ? 0.4 : 0.88
-    ctx.beginPath()
-    ctx.moveTo(r, 0); ctx.lineTo(-r * 0.75, r * 0.7); ctx.lineTo(-r * 0.4, 0); ctx.lineTo(-r * 0.75, -r * 0.7)
-    ctx.closePath(); ctx.fill()
-    if (isSel || isHi) {
-      ctx.globalAlpha = 1
-      ctx.strokeStyle = isHi ? COLORS.cyan : COLORS.amber
-      ctx.lineWidth = 1.4
-      ctx.beginPath(); ctx.arc(0, 0, r + 4, 0, Math.PI * 2); ctx.stroke()
-    }
-    ctx.restore()
-    ctx.globalAlpha = 1
+    const alpha = v.status === 'offline' ? 0.4 : 0.88
+    const key = col + alpha
+    if (!groups.has(key)) groups.set(key, { col, alpha, items: [] })
+    groups.get(key).items.push({ x, y, yaw: v._yaw, r: isSel ? 6.5 : hovered ? 5.2 : 3.2 })
+    if (isSel || isHi) marks.push({ x, y, r: isSel ? 6.5 : 3.2, col: isHi ? COLORS.cyan : COLORS.amber })
     if (showLabels || isSel || isHi || hovered) {
       ctx.font = '9px "IBM Plex Mono", sans-serif'
       ctx.fillStyle = isSel ? COLORS.amber : 'rgba(203,216,219,0.72)'
-      ctx.fillText(v.code, x + r + 3, y - 4)
+      ctx.fillText(v.code, x + 7, y - 4)
       if (isSel && view.scale > 6) {
         ctx.fillStyle = 'rgba(120,138,143,0.7)'
-        ctx.fillText(`${v.battery}%`, x + r + 3, y + 6)
+        ctx.fillText(`${v.battery}%`, x + 7, y + 6)
       }
     }
+  })
+  groups.forEach(({ col, alpha, items }) => {
+    ctx.fillStyle = col
+    ctx.globalAlpha = alpha
+    ctx.beginPath()
+    items.forEach(({ x, y, yaw, r }) => {
+      const c = Math.cos(-yaw); const s = Math.sin(-yaw)
+      const p = (dx, dy) => [x + dx * c - dy * s, y + dx * s + dy * c]
+      const a = p(r, 0); const b = p(-r * 0.75, r * 0.7); const d = p(-r * 0.4, 0); const e = p(-r * 0.75, -r * 0.7)
+      ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.lineTo(d[0], d[1]); ctx.lineTo(e[0], e[1]); ctx.closePath()
+    })
+    ctx.fill()
+  })
+  ctx.globalAlpha = 1
+  marks.forEach(m => {
+    ctx.strokeStyle = m.col
+    ctx.lineWidth = 1.4
+    ctx.beginPath(); ctx.arc(m.x, m.y, m.r + 4, 0, Math.PI * 2); ctx.stroke()
   })
 }
 
@@ -722,7 +783,26 @@ function zoomBy (d) {
   view.scale = next
 }
 
-defineExpose({ fit, zoomBy, fps, hover })
+defineExpose({ fit, zoomBy, fps, hover, perfSummary })
+
+function perfSummary (seconds = 60) {
+  const cutoff = Date.now() - Math.max(1, seconds) * 1000
+  const list = perfSamples.filter(s => s.at >= cutoff).map(s => s.fps)
+  const drawAvg = drawMsCount ? Math.round((drawMsSum / drawMsCount) * 100) / 100 : 0
+  drawMsSum = 0
+  drawMsCount = 0
+  if (!list.length) return { samples: 0, avg: 0, min: 0, max: 0, p95: 0, drawAvgMs: drawAvg, vehicles: vehiclesOfFloor.value.length }
+  const sorted = [...list].sort((a, b) => a - b)
+  return {
+    samples: list.length,
+    avg: Math.round(list.reduce((a, b) => a + b, 0) / list.length),
+    min: sorted[0],
+    max: sorted[sorted.length - 1],
+    p95: sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))],
+    drawAvgMs: drawAvg,
+    vehicles: vehiclesOfFloor.value.length
+  }
+}
 
 onMounted(() => {
   resize()
@@ -733,6 +813,9 @@ onMounted(() => {
   window.addEventListener('resize', resize)
   setTimeout(() => { resize(); fit() }, 260)
   raf = requestAnimationFrame(draw)
+  if (props.mode === 'view') {
+    window.__rcsPerf = { summary: perfSummary, get fps () { return fps.value }, get samples () { return perfSamples.slice() } }
+  }
 })
 onBeforeUnmount(() => {
   cancelAnimationFrame(raf)
@@ -740,6 +823,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('keyup', onKey)
   window.removeEventListener('resize', resize)
+  if (props.mode === 'view' && window.__rcsPerf?.summary === perfSummary) delete window.__rcsPerf
 })
 
 watch(() => [props.floorId, props.graph], () => { fit() }, { deep: false })

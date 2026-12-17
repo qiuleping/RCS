@@ -9,16 +9,17 @@ import Glyph from '../components/Glyph.vue'
 import { getGraph, CN, VEHICLE_TYPES, ENUMS } from '../live/maps'
 import { dataset, vehiclesById, tasksById, overview, iso, nowIso, OPERATOR } from '../live/data'
 import { api } from '../live/api'
-import { rt, recentEvents } from '../live/realtime'
-import { app, currentMap, floors, fmt, ago, pushToast, cn } from '../store'
+import { rt } from '../live/realtime'
+import { app, currentMap, floors, fmt, ago, pushToast, toastError, cn } from '../store'
 
 const router = useRouter()
 const graph = computed(() => getGraph(app.mapId))
 const mapRef = ref(null)
 const ov = ref(null)
-const events = ref(recentEvents(7))
+const events = computed(() => rt.feed.slice(0, 9))
 const selectedVehicle = ref(null)
 const selectedTask = ref(null)
+const selectedTaskDetail = ref(null)
 const selectedElevator = ref(null)
 const vehicleSnap = ref(null)
 const layerOpen = ref(true)
@@ -29,12 +30,14 @@ const layers = ref({ areas: true, edges: true, stations: true, locations: true, 
 const busy = ref(false)
 const cmdState = ref(null)
 const areaRev = ref(0)
+const fps = ref(0)
+const focusPoint = ref(null)
 const confirm = ref({ open: false, kind: 'warn', title: '', text: '', action: null, confirmText: '确认' })
 const controlTarget = ref('')
 const reason = ref('')
 let snapshotTimer = null
-let eventTimer = null
-let refreshTimer = null
+let overviewTimer = null
+let lastOverviewAt = 0
 
 const vehicles = computed(() => {
   void rt.revision
@@ -49,49 +52,125 @@ const activeAlarms = computed(() => {
 })
 const areas = computed(() => {
   void areaRev.value
+  void rt.revision
   return graph.value.areas.filter(a => a.floorId === app.floorId)
 })
 const elevators = computed(() => {
   void rt.revision
-  return graph.value.elevators
+  return (graph.value.elevators || []).filter(e => !e.servedFloors?.length || e.servedFloors.includes(app.floorId))
 })
-const floorCount = computed(() => vehicles.value.filter(v => v.position.floorId === app.floorId).length)
+const floorCount = computed(() => vehicles.value.filter(v => v.position?.floorId === app.floorId).length)
 const congestion = computed(() => {
   const counts = new Map()
-  vehicles.value.forEach(v => { if (v._edgeId && v.status === 'work') counts.set(v._edgeId, (counts.get(v._edgeId) || 0) + 1) })
+  vehicles.value.forEach(v => { if (v.position?.edgeId && v.status === 'work') counts.set(v.position.edgeId, (counts.get(v.position.edgeId) || 0) + 1) })
   return [...counts.entries()].filter(([, c]) => c >= 10).sort((a, b) => b[1] - a[1]).slice(0, 5)
     .map(([edgeId, count]) => ({ edgeId, count, level: count >= 16 ? 'high' : 'mid' }))
 })
+const taskActions = computed(() => selectedTaskDetail.value?.actions || [])
+const taskCrossLayer = computed(() => {
+  const list = taskActions.value
+  return list.length > 1 && list.some(a => a.layer !== list[0].layer)
+})
 
 async function loadOverview () {
+  lastOverviewAt = Date.now()
   const res = await api.overview(app.mapId)
   ov.value = res.data
 }
+
+// P-12：区域/电梯/资源运行时状态来自独立查询接口，不用地图静态图代替。
+async function loadRuntime () {
+  try {
+    const [els, ars, res] = await Promise.all([
+      api.listElevators(app.mapId),
+      api.listAreas(app.mapId),
+      api.listResources({ mapId: app.mapId })
+    ])
+    els.data.forEach(e => {
+      const cur = (graph.value.elevators || []).find(x => x.id === e.id || x.code === e.code)
+      if (cur) Object.assign(cur, e)
+      else graph.value.elevators.push(e)
+    })
+    ars.data.forEach(a => {
+      const cur = (graph.value.areas || []).find(x => x.areaId === a.areaId && x.floorId === a.floorId)
+      if (cur) Object.assign(cur, a)
+    })
+    dataset.resources = res.data
+    areaRev.value++
+  } catch (e) {
+    console.warn('[rcs] 运行时区域/电梯/资源加载失败', e)
+  }
+}
+
+function scheduleOverview () {
+  if (overviewTimer) return
+  const wait = Math.max(0, 1000 - (Date.now() - lastOverviewAt))
+  overviewTimer = setTimeout(async () => {
+    overviewTimer = null
+    try { await loadOverview() } catch { /* 实时通道降级时保留旧值 */ }
+  }, wait)
+}
+
+async function loadTaskDetail (taskId) {
+  selectedTaskDetail.value = null
+  if (!taskId) return
+  try {
+    const res = await api.getTask(taskId)
+    if (selectedVehicle.value?.taskId === taskId) selectedTaskDetail.value = res.data
+  } catch { /* 任务可能已结束 */ }
+}
+
+function focusObject (obj) {
+  if (!obj?.id && !obj?.objectId) return
+  const id = obj.id || obj.objectId
+  if (obj.type === 'vehicle' || obj.objectType === 'vehicle') {
+    const v = dataset.vehicles.find(x => x.code === id || x.id === id)
+    if (v) {
+      if (v.mapId !== app.mapId) app.mapId = v.mapId
+      onPick({ type: 'vehicle', id: v.id, item: v })
+      focusPoint.value = { x: v.position.x, y: v.position.y, nonce: Date.now() }
+    }
+  } else if (obj.type === 'elevator' || obj.objectType === 'elevator') {
+    const e = (graph.value.elevators || []).find(x => x.code === id || x.id === id)
+    if (e) selectedElevator.value = e
+  }
+}
+
 onMounted(async () => {
-  await loadOverview()
+  await Promise.all([loadOverview().catch(() => {}), loadRuntime()])
+  applyFocusFromStore()
   snapshotTimer = setInterval(() => {
     if (selectedVehicle.value) {
       const v = vehiclesById.get(selectedVehicle.value.id)
       if (v) vehicleSnap.value = { ...v, position: { ...v.position } }
     }
   }, 900)
-  eventTimer = setInterval(() => {
-    const v = vehicles.value[Math.floor(Math.random() * Math.max(1, vehicles.value.length))]
-    if (!v) return
-    const topic = Math.random() > 0.4 ? 'vehicle.position' : Math.random() > 0.5 ? 'task.status' : 'resource.state'
-    const text = topic === 'vehicle.position'
-      ? `${v.code} · (${v.position.x.toFixed(1)}, ${v.position.y.toFixed(1)}) · ${v.position.floorId}F · ${v.status}`
-      : topic === 'task.status'
-        ? `${v.code} · ${v.taskId ? tasksById.get(v.taskId)?.extTaskId || '任务' : '无任务'} → ${v.taskId ? tasksById.get(v.taskId)?.status : 'idle'}`
-        : `${graph.value.elevators[0].code} · phase=${graph.value.elevators[0].phase} · door=${graph.value.elevators[0].doorState}`
-    events.value.unshift({ id: String(Date.now()), topic, at: nowIso(), text, level: topic === 'task.status' ? 'info' : 'muted' })
-    if (events.value.length > 9) events.value.pop()
-  }, 3200)
-  refreshTimer = setInterval(loadOverview, 4000)
 })
 onBeforeUnmount(() => {
-  clearInterval(snapshotTimer); clearInterval(eventTimer); clearInterval(refreshTimer)
+  clearInterval(snapshotTimer)
+  clearTimeout(overviewTimer)
 })
+
+watch(() => rt.revision, scheduleOverview)
+watch(() => app.mapId, () => { loadOverview().catch(() => {}); loadRuntime(); applyFocusFromStore() })
+watch(() => app.focusObject, applyFocusFromStore)
+
+async function openElevator (e) {
+  selectedElevator.value = e
+  selectedVehicle.value = null
+  try {
+    const res = await api.getElevator(e.id)
+    Object.assign(e, res.data)
+    selectedElevator.value = e
+  } catch { /* 保留运行时列表数据 */ }
+}
+
+function applyFocusFromStore () {
+  if (!app.focusObject) return
+  focusObject(app.focusObject)
+  app.focusObject = null
+}
+
 
 function onPick (hit) {
   if (!hit) return
@@ -100,10 +179,12 @@ function onPick (hit) {
     vehicleSnap.value = { ...hit.item, position: { ...hit.item.position } }
     cmdState.value = null
     selectedTask.value = hit.item.taskId ? tasksById.get(hit.item.taskId) : null
+    selectedTaskDetail.value = null
+    if (hit.item.taskId) void loadTaskDetail(hit.item.taskId)
     selectedElevator.value = null
   } else if (hit.type === 'station') {
-    const ev = graph.value.elevators.find(e => e.hallStation === hit.id)
-    if (ev) { selectedElevator.value = ev; selectedVehicle.value = null }
+    const ev = graph.value.elevators.find(e => e.hallStation === hit.id || e.hallStations?.[app.floorId] === hit.id)
+    if (ev) openElevator(ev)
   } else if (hit.type === 'area') {
     pushToast({ kind: 'info', title: `区域 ${hit.id}`, message: `状态 ${cn('areaState', hit.item.state)} · 容量 ${hit.item.capacity}`, meta: `areaId=${hit.id} · floor=${hit.item.floorId}` })
   }
@@ -160,58 +241,66 @@ async function doControl (command) {
       }
     }, 400)
   } catch (e) {
-    pushToast({ kind: 'err', title: '指令下发失败', message: e.message, meta: e.code })
+    toastError('指令下发失败', e)
   } finally { busy.value = false }
 }
 
 async function setAreaState (area, state) {
-  controlTarget.value = ''
+  controlTarget.value = 'area'
+  reason.value = ''
   confirm.value = {
     open: true, kind: 'danger', title: `区域状态变更 · ${area.areaId}`,
     text: `将 ${area.floorId}F ${area.name} 置为「${cn('areaState', state)}」。封锁 ≤3 秒生效，新任务不再进入；变更将记录操作人、原因与时间并写审计（ARE-004 / NFR-018）。`,
     confirmText: '确认变更',
     action: async () => {
+      if (!reason.value.trim()) { pushToast({ kind: 'warn', title: '请填写操作原因', message: '区域状态变更要求 reason 1..200 字（C-06）' }); return }
       try {
-        const res = await api.setAreaState(area.areaId, state, app.mapId, '监控视图区域封锁操作')
+        const res = await api.setAreaState(area.areaId, state, app.mapId, reason.value.trim())
         Object.assign(area, res.data)
         areaRev.value++
         confirm.value.open = false
         pushToast({ kind: 'ok', title: '区域状态已生效', message: `${area.areaId} → ${cn('areaState', state)}`, meta: 'audit_log 已写入 · WS area.state' })
       } catch (e) {
-        pushToast({ kind: 'err', title: '区域状态变更失败', message: e.message, meta: e.code })
+        toastError('区域状态变更失败', e)
       }
     }
   }
 }
 
 function manualElevator (ev, action) {
-  controlTarget.value = ''
+  controlTarget.value = 'elevator'
+  reason.value = ''
   confirm.value = {
     open: true, kind: 'warn', title: `人工介入 · ${ev.code}`,
     text: `执行「${action === 'call' ? '手动呼梯' : action === 'confirm_floor' ? '确认楼层' : '手动放行'}」，操作二次确认并写审计；介入节点将出现在任务时间线与电梯行程七阶段记录中（FLR-007）。`,
     confirmText: '执行',
     action: async () => {
-      const patch = action === 'call'
-        ? { phase: 'call', state: 'idle' }
-        : action === 'confirm_floor'
-          ? { phase: 'arrive', currentFloor: app.floorId, state: 'running' }
-          : { phase: 'door_open_exit', doorState: 'open', state: 'door_open' }
+      if (!reason.value.trim()) { pushToast({ kind: 'warn', title: '请填写操作原因', message: '电梯人工介入要求 reason 1..200 字（C-05）' }); return }
       try {
-        const res = await api.manualElevator(ev.id, { ...patch, reason: '监控视图人工介入' })
+        const res = await api.manualElevator(ev.id, { action, floor: app.floorId, reason: reason.value.trim() })
         Object.assign(ev, res.data)
         confirm.value.open = false
         pushToast({ kind: 'ok', title: '人工介入已下发', message: `${ev.code} · ${action}`, meta: 'audit_log 已写入 · elevator.state' })
       } catch (e) {
-        pushToast({ kind: 'err', title: '人工介入失败', message: e.message, meta: e.code })
+        toastError('人工介入失败', e)
       }
     }
   }
 }
 
 function openTask () {
-  if (!selectedTask.value) return
-  app.taskKeyword = selectedTask.value.extTaskId
+  const t = selectedTaskDetail.value || selectedTask.value
+  if (!t) return
+  if (t.extTaskId) app.taskKeyword = t.extTaskId
+  app.taskOpenId = t.id
   router.push('/tasks')
+}
+
+function closeVehicle () {
+  selectedVehicle.value = null
+  vehicleSnap.value = null
+  selectedTask.value = null
+  selectedTaskDetail.value = null
 }
 
 const topicColor = (t) => t === 'task.status' ? 'var(--amber)' : t === 'vehicle.position' ? 'var(--cyan)' : t === 'vehicle.command' ? 'var(--violet)' : 'var(--text-dim)'
@@ -267,14 +356,14 @@ const barPct = computed(() => {
           <span class="delta">严重 {{ activeAlarms.filter(a => a.level === 'critical').length }}</span>
         </div>
         <div class="kpi">
-          <span class="micro">调度周期 P99 / 推送</span>
-          <div class="v"><b class="mono">187</b><i class="mono">ms</i><span class="sep">/</span><b class="mono" style="font-size:15px">{{ rt.msgPerSec }}</b><i class="mono">msg/s</i></div>
-          <span class="delta">判据 ≤200ms · NFR-002</span>
+          <span class="micro">实时通道 REALTIME</span>
+          <div class="v"><b class="mono" style="font-size:15px">{{ rt.mode === 'ws' ? 'WS' : rt.mode === 'polling' ? 'POLL' : 'OFF' }}</b><span class="sep">/</span><b class="mono" style="font-size:15px">{{ rt.msgPerSec }}</b><i class="mono">msg/s</i></div>
+          <span class="delta">{{ rt.mode === 'polling' ? `降级轮询 ${rt.pollIntervalMs / 1000}s` : rt.mode === 'ws' ? `延迟 ${rt.latencyMs}ms` : '重连中' }} · UI-011</span>
         </div>
         <div class="kpi">
           <span class="micro">本层渲染 RENDER</span>
-          <div class="v"><b class="mono">{{ floorCount }}</b><i class="mono">台</i></div>
-          <span class="delta">{{ app.floorId }}F · 帧率 ≥25fps 判据</span>
+          <div class="v"><b class="mono">{{ floorCount }}</b><i class="mono">台</i><span class="sep">/</span><b class="mono" style="font-size:15px">{{ fps }}</b><i class="mono">fps</i></div>
+          <span class="delta">{{ app.floorId }}F · 目标 60fps（判据 ≥25）</span>
         </div>
       </div>
 
@@ -296,15 +385,17 @@ const barPct = computed(() => {
           <div class="panel corner">
             <div class="panel-hd">区域状态<span class="right mono">{{ areas.length }}</span></div>
             <div class="panel-bd area-list">
+              <div v-if="!areas.length" class="empty" style="padding:14px">本层（{{ app.floorId }}F）无区域定义</div>
               <div v-for="a in areas" :key="a.areaId" class="area-row">
                 <div class="row1">
                   <b class="mono">{{ a.areaId }}</b>
                   <StatusPill :value="a.state" group="areaState" />
-                  <span class="right mono">{{ vehicles.filter(v => v.position.areaId === a.areaId && v.position.floorId === a.floorId).length }}/{{ a.capacity || '∞' }}</span>
+                  <span class="right mono">{{ a.vehiclesInArea ?? vehicles.filter(v => v.position.areaId === a.areaId && v.position.floorId === a.floorId).length }}/{{ a.capacity || '∞' }}</span>
                 </div>
                 <div class="row2">
                   <span>{{ a.name }}</span>
                   <span v-if="a.stateReason" class="mono" style="color:var(--amber)">{{ a.stateReason }}</span>
+                  <span v-if="a.state === 'locking' || a.state === 'clearing'" class="right mono">清场 {{ a.clearingProgress ?? 0 }}%</span>
                 </div>
                 <div class="area-actions">
                   <button v-if="a.state === 'normal'" class="btn sm" @click="setAreaState(a, 'locking')">封锁</button>
@@ -318,7 +409,7 @@ const barPct = computed(() => {
           <div class="panel corner">
             <div class="panel-hd">电梯<span class="right micro">FLR-006</span></div>
             <div class="panel-bd elev-list">
-              <button v-for="e in elevators" :key="e.id" class="elev-row" @click="selectedElevator = e">
+              <button v-for="e in elevators" :key="e.id" class="elev-row" @click="openElevator(e)">
                 <div class="row1">
                   <b class="mono">{{ e.code }}</b>
                   <span class="mono dim">{{ e.servedFloors.join('/') }}F</span>
@@ -351,8 +442,10 @@ const barPct = computed(() => {
               :alarms="activeAlarms"
               :selected-vehicle-id="selectedVehicle?.id || ''"
               :highlight-vehicles="[]"
+              :focus="focusPoint"
               mode="view"
               @pick="onPick"
+              @fps="fps = $event"
             />
             <div v-if="!floorCount" class="map-empty">
               <b>{{ app.floorId }}F 当前无车辆</b>
@@ -414,7 +507,7 @@ const barPct = computed(() => {
     </div>
 
     <!-- 车辆详情抽屉 -->
-    <Drawer v-if="vehicleSnap" :title="vehicleSnap.code" :subtitle="`${vehicleSnap.typeCode} · ${vehicleSnap.mapCode} · VDA5050`" width="540px" @close="selectedVehicle = null; vehicleSnap = null">
+    <Drawer v-if="vehicleSnap" :title="vehicleSnap.code" :subtitle="`${vehicleSnap.typeCode} · ${vehicleSnap.mapCode} · VDA5050`" width="540px" @close="closeVehicle">
       <template #title>
         <span class="mono">{{ vehicleSnap.code }}</span>
         <StatusPill :value="vehicleSnap.status" group="agvStatus" />
@@ -443,8 +536,13 @@ const barPct = computed(() => {
           <span class="right mono-xs">{{ cn('priority', selectedTask.priority) }}优先级</span>
         </div>
         <div class="mono-xs" style="margin-top:5px">
-          {{ selectedTask.actions[0].station }}（{{ selectedTask.actions[0].layer }}F） → {{ selectedTask.actions[1].station }}（{{ selectedTask.actions[1].layer }}F）
-          · {{ selectedTask.actions.filter(a => a.layer !== selectedTask.actions[0].layer).length ? '跨层任务' : '同层任务' }}
+          <template v-if="taskActions.length >= 2">
+            {{ taskActions[0].station }}（{{ taskActions[0].layer }}F） → {{ taskActions[1].station }}（{{ taskActions[1].layer }}F）
+            · {{ taskCrossLayer ? '跨层任务' : '同层任务' }}
+          </template>
+          <template v-else>
+            {{ selectedTask.currentStation || '—' }} · {{ selectedTask.currentLayer }}F · 任务动作加载中
+          </template>
         </div>
         <button class="btn sm" style="margin-top:7px" @click="openTask">打开任务详情 <Glyph name="chevron" :size="10" /></button>
       </div>
@@ -504,6 +602,17 @@ const barPct = computed(() => {
           </div>
         </div>
       </div>
+      <div class="sec-title">乘梯行程 <span class="right mono-xs">GET /elevators/{id} · 最近 {{ selectedElevator.trips?.length || 0 }} 条</span></div>
+      <div v-if="selectedElevator.trips?.length" class="trip-list">
+        <div v-for="t in selectedElevator.trips.slice(0, 5)" :key="t.id" class="trip-row">
+          <span class="mono">{{ t.vehicleCode || '—' }}</span>
+          <span class="mono-xs">{{ t.fromFloor }}F → {{ t.toFloor }}F</span>
+          <span class="chip">{{ t.phase }}</span>
+          <span class="right mono-xs">{{ fmt(t.createdAt, false) }} · {{ t.status }}</span>
+        </div>
+      </div>
+      <div v-else class="empty" style="padding:10px">暂无乘梯行程记录</div>
+
       <div class="sec-title">人工介入 <span class="right mono-xs">FLR-007 · 写审计</span></div>
       <div class="flex wrap">
         <button class="btn sm" @click="manualElevator(selectedElevator, 'call')">手动呼梯</button>
@@ -605,6 +714,9 @@ const barPct = computed(() => {
 .cong-row { display: flex; align-items: center; gap: 7px; font-size: 11px; padding: 3px 0; }
 .cong-row i { width: 14px; height: 3px; background: var(--amber); }
 .cong-row i.high { background: var(--red); }
+
+.trip-list { display: flex; flex-direction: column; gap: 4px; }
+.trip-row { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line-soft); padding: 5px 8px; font-size: 11px; }
 
 .task-mini { border: 1px solid var(--line); padding: 8px; background: #0d1112; }
 .cmd-state { border: 1px solid var(--line-soft); padding: 8px; background: #0d1112; }

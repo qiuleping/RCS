@@ -11,8 +11,10 @@ export const app = reactive({
   specOpen: false,
   toasts: [],
   taskKeyword: '',
+  taskOpenId: '',
   restoreMap: null,
-  alarmFocusId: null
+  alarmFocusId: null,
+  focusObject: null
 })
 
 const fallbackMap = { id: '', code: '—', name: '加载中', floors: 1, sceneIds: [] }
@@ -29,6 +31,43 @@ export function pushToast ({ kind = 'info', title, message = '', meta = '', time
 export function dismissToast (id) {
   const i = app.toasts.findIndex(t => t.id === id)
   if (i >= 0) app.toasts.splice(i, 1)
+}
+
+// 错误码 → 前端处理提示（api-contract 7.2 / I-04，覆盖后端暂用的 1003/3006）。
+export const ERROR_HINTS = {
+  'RCS-1001': '参数校验失败，请检查字段',
+  'RCS-1002': '版本冲突，请刷新后重试',
+  'RCS-1003': '必填项缺失或非法',
+  'RCS-2001': '未登录或令牌过期，请重新登录',
+  'RCS-2002': '无权限，入口已隐藏',
+  'RCS-2003': '区域越权，数据已过滤',
+  'RCS-3001': '对象不存在，已显示空态',
+  'RCS-3002': '当前状态不允许该操作',
+  'RCS-3003': '地图存在阻断问题，禁止发布',
+  'RCS-3004': '对象仍被引用，无法删除',
+  'RCS-3005': '存在警告，确认后以 force=true 重新发布',
+  'RCS-3006': '车辆状态不允许该指令',
+  'RCS-4001': '业务规则拒绝（容量/车型等）',
+  'RCS-4002': '导出范围或行数超限',
+  'RCS-5001': '触发限流，请退避重试',
+  'RCS-6001': '依赖服务不可用，正在自动重试',
+  'RCS-7001': '配置非法，请检查字段',
+  'RCS-9001': '系统异常，请上报 traceId',
+  'RCS-9002': '用户级限流，请退避重试'
+}
+
+export function errorMeta (err) {
+  if (!err) return ''
+  return [err.code, ERROR_HINTS[err.code], err.traceId].filter(Boolean).join(' · ')
+}
+
+export function toastError (title, err, fallback = '') {
+  return pushToast({
+    kind: 'err',
+    title,
+    message: err?.message || fallback || '未知错误',
+    meta: errorMeta(err)
+  })
 }
 
 export function switchMap (id) {
@@ -80,6 +119,15 @@ export function dayStart (daysAgo = 0) {
   return d.toISOString().slice(0, 19) + '+08:00'
 }
 export const cn = (group, key) => CN[group]?.[key] || key
+
+export function saveBlob (blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 
 export function csvDownload (filename, rows) {
   const text = rows.map(r => r.map(cell => {

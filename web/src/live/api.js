@@ -1,20 +1,39 @@
 // 与 api-contract.md 对齐的真实 BFF 客户端；视图沿用原型的方法签名。
-import { request } from './http'
+import { request, download } from './http'
 import { dataset, mergeTasks, mergeVehicles, mergeAlarms } from './data'
 
-const COMMAND_MAP = {
+function listOf (payload) {
+  if (Array.isArray(payload)) return payload
+  return payload?.items || []
+}
+
+function pageOf (res, items) {
+  return res.page || { total: items.length, totalExact: true, nextCursor: '', hasMore: false }
+}
+
+// 契约 4.2.5 / I-03：对外指令集；当前 BFF 仍为旧指令集，仅在明确不支持时降级重试并标记 compat。
+const LEGACY_COMMANDS = {
   to_standby: 'go_home',
   to_charge: 'charge',
   manual: 'pause',
   auto: 'resume',
-  pause: 'pause',
-  resume: 'resume',
-  stop: 'stop',
   cancel_task: 'cancel_task',
-  go_home: 'go_home',
-  charge: 'charge',
-  clear_fault: 'clear_fault'
+  pause: 'pause',
+  resume: 'resume'
 }
+
+const LEGACY_ELEVATOR = {
+  call: { phase: 'call', state: 'idle' },
+  confirm_floor: { phase: 'arrive', state: 'running' },
+  release: { phase: 'door_open_exit', doorState: 'open', state: 'door_open' }
+}
+
+function unsupported (e) {
+  return e && e.code === 'RCS-1001'
+}
+
+// 首次探测到当前 BFF 未实现契约字段后置位，后续直接走兼容分支，避免重复 400 与控制台噪声。
+let legacyBackend = false
 
 export const api = {
   async profile () {
@@ -33,8 +52,13 @@ export const api = {
 
   async listTasks (q = {}) {
     const res = await request('/tasks', { query: q })
-    mergeTasks(res.data || [])
-    return res
+    const items = listOf(res.data)
+    mergeTasks(items)
+    return { ...res, data: items, page: pageOf(res, items) }
+  },
+
+  async exportTasks (q = {}) {
+    return download('/tasks/export', { query: q })
   },
 
   async getTask (id) {
@@ -57,8 +81,9 @@ export const api = {
 
   async listVehicles (q = {}) {
     const res = await request('/vehicles', { query: q })
-    mergeVehicles(res.data || [])
-    return res
+    const items = listOf(res.data)
+    mergeVehicles(items)
+    return { ...res, data: items }
   },
 
   async getVehicle (id) {
@@ -68,17 +93,32 @@ export const api = {
   },
 
   async controlVehicle (id, command, params = {}) {
-    const mapped = COMMAND_MAP[command] || command
+    const reason = params.reason || ''
+    // 契约优先：{command, params, confirm}；后端 I-03 未实现时回退旧指令集。
+    if (!legacyBackend) {
+      try {
+        const res = await request(`/vehicles/${id}/control`, {
+          method: 'POST',
+          body: { command, params: { ...params, reason }, confirm: true }
+        })
+        return { ...res, data: { ...res.data, timeoutMs: res.data?.timeoutMs || 5000 } }
+      } catch (e) {
+        if (!unsupported(e)) throw e
+        legacyBackend = true
+      }
+    }
+    const legacy = LEGACY_COMMANDS[command] || command
     const res = await request(`/vehicles/${id}/control`, {
-      method: 'POST', body: { command: mapped, reason: params.reason || '' }
+      method: 'POST', body: { command: legacy, reason }
     })
-    return { ...res, data: { ...res.data, timeoutMs: 5000 } }
+    return { ...res, compat: true, data: { ...res.data, timeoutMs: res.data?.timeoutMs || 5000, legacyCommand: legacy } }
   },
 
   async listAlarms (q = {}) {
     const res = await request('/alarms', { query: q })
-    mergeAlarms(res.data || [])
-    return res
+    const items = listOf(res.data)
+    mergeAlarms(items)
+    return { ...res, data: items, page: pageOf(res, items) }
   },
 
   async getAlarm (id) {
@@ -87,20 +127,43 @@ export const api = {
     return res
   },
 
-  async ackAlarm (id) {
-    return request(`/alarms/${id}/ack`, { method: 'POST', body: {} })
+  async ackAlarm (id, reason) {
+    return request(`/alarms/${id}/ack`, { method: 'POST', body: { reason } })
   },
 
   async closeAlarm (id, reason) {
     return request(`/alarms/${id}/close`, { method: 'POST', body: { reason } })
   },
 
-  async suppressAlarm (id, seconds) {
-    return request(`/alarms/${id}/suppress`, { method: 'POST', body: { seconds } })
+  async suppressAlarm (id, durationSec, reason) {
+    if (!legacyBackend) {
+      try {
+        return await request(`/alarms/${id}/suppress`, { method: 'POST', body: { durationSec, reason, confirm: true } })
+      } catch (e) {
+        if (!unsupported(e)) throw e
+        legacyBackend = true
+      }
+    }
+    // C-02：当前 BFF 仍为 {seconds}，契约化后移除。
+    return request(`/alarms/${id}/suppress`, { method: 'POST', body: { seconds: durationSec } })
   },
 
-  async retryNotify (id, channel) {
+  async notifyAlarm (id, channelIds, reason) {
+    if (!legacyBackend) {
+      try {
+        return await request(`/alarms/${id}/notify`, { method: 'POST', body: { channelIds, reason } })
+      } catch (e) {
+        if (!unsupported(e)) throw e
+        legacyBackend = true
+      }
+    }
+    // C-02：当前 BFF 仍为 {channel}。
+    const channel = (channelIds || [])[0] || ''
     return request(`/alarms/${id}/notify`, { method: 'POST', body: { channel } })
+  },
+
+  async exportAlarms (q = {}) {
+    return download('/alarms/export', { query: q })
   },
 
   async listRules () {
@@ -144,23 +207,67 @@ export const api = {
   },
 
   async setAreaState (areaId, state, mapId, reason) {
-    return request(`/areas/${areaId}/state`, { method: 'POST', body: { mapId, state, reason } })
+    // 契约 4.2.4：{mapId, state, reason, confirm}；I-06 当前 BFF 拒绝 confirm，按错误降级重试。
+    if (!legacyBackend) {
+      try {
+        return await request(`/areas/${areaId}/state`, {
+          method: 'POST', body: { mapId, state, reason, confirm: true }
+        })
+      } catch (e) {
+        if (!unsupported(e)) throw e
+        legacyBackend = true
+      }
+    }
+    return request(`/areas/${areaId}/state`, {
+      method: 'POST', body: { mapId, state, reason }
+    })
   },
 
-  async manualElevator (id, patch) {
-    return request(`/elevators/${id}/manual`, { method: 'POST', body: patch })
+  async manualElevator (id, { action, floor, reason }) {
+    // 契约 4.2.9：{action, floor?, reason, confirm}；I-07 后端仍接收字段 patch，按错误降级重试。
+    if (!legacyBackend) {
+      try {
+        return await request(`/elevators/${id}/manual`, {
+          method: 'POST', body: { action, floor, reason, confirm: true }
+        })
+      } catch (e) {
+        if (!unsupported(e)) throw e
+        legacyBackend = true
+      }
+    }
+    const patch = LEGACY_ELEVATOR[action] || {}
+    return request(`/elevators/${id}/manual`, { method: 'POST', body: { ...patch, reason } })
   },
 
   async listResources (q = {}) {
-    return request('/resources', { query: q })
+    const res = await request('/resources', { query: q })
+    return { ...res, data: listOf(res.data) }
+  },
+
+  async releaseResource (id, reason) {
+    return request(`/resources/${id}/release`, { method: 'POST', body: { reason } })
+  },
+
+  async disableResource (id, reason) {
+    return request(`/resources/${id}/disable`, { method: 'POST', body: { reason } })
+  },
+
+  async resetResource (id) {
+    return request(`/resources/${id}/reset`, { method: 'POST', body: {} })
   },
 
   async listElevators (mapId) {
-    return request('/elevators', { query: { mapId } })
+    const res = await request('/elevators', { query: { mapId } })
+    return { ...res, data: listOf(res.data) }
+  },
+
+  async getElevator (id) {
+    return request(`/elevators/${id}`)
   },
 
   async listAreas (mapId) {
-    return request('/areas', { query: { mapId } })
+    const res = await request('/areas', { query: { mapId } })
+    return { ...res, data: listOf(res.data) }
   }
 }
 

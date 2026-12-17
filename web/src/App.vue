@@ -7,7 +7,7 @@ import Drawer from './components/Drawer.vue'
 import { app, currentMap, currentScene, switchMap, switchScene, switchFloor, floors, pushToast, rt } from './store'
 import { MAPS, SCENES, CN } from './live/maps'
 import { dataset } from './live/data'
-import { startRealtime, stopRealtime, setMode, simulateDrop } from './live/realtime'
+import { startRealtime, stopRealtime, setMode, setPollInterval, simulateDrop } from './live/realtime'
 import { api } from './live/api'
 
 const route = useRoute()
@@ -17,16 +17,21 @@ const search = ref('')
 const profile = ref({ displayName: '王操作', roles: ['ops'] })
 
 const nav = [
-  { to: '/monitor', icon: 'monitor', label: '实时监控', key: 'monitor' },
-  { to: '/tasks', icon: 'tasks', label: '任务中心', key: 'tasks' },
-  { to: '/map-editor', icon: 'map', label: '地图编辑', key: 'map-editor' },
-  { to: '/alarms', icon: 'alarm', label: '告警中心', key: 'alarms', badge: true }
+  { to: '/monitor', icon: 'monitor', label: '实时监控', key: 'monitor', perm: 'monitor.view' },
+  { to: '/tasks', icon: 'tasks', label: '任务中心', key: 'tasks', perm: 'task.view' },
+  { to: '/map-editor', icon: 'map', label: '地图编辑', key: 'map-editor', perm: 'map.edit' },
+  { to: '/vehicles', icon: 'vehicle', label: '车辆管理', key: 'vehicles', perm: 'vehicle.control' },
+  { to: '/resources', icon: 'resource', label: '资源管理', key: 'resources', perm: 'resource.release' },
+  { to: '/alarms', icon: 'alarm', label: '告警中心', key: 'alarms', badge: true, perm: 'alarm.view' }
 ]
 const navDisabled = [
-  { icon: 'vehicle', label: '车辆管理（原型未覆盖）' },
-  { icon: 'resource', label: '资源管理（原型未覆盖）' },
-  { icon: 'settings', label: '系统设置（原型未覆盖）' }
+  { icon: 'settings', label: '系统设置（BFF 未就绪）' }
 ]
+const visibleNav = computed(() => {
+  const perms = profile.value?.permissions
+  if (!Array.isArray(perms) || !perms.length) return nav
+  return nav.filter(n => !n.perm || perms.includes(n.perm))
+})
 
 const activeAlarms = computed(() => {
   void rt.revision
@@ -35,7 +40,7 @@ const activeAlarms = computed(() => {
 const activeCount = computed(() => activeAlarms.value.length)
 const criticalCount = computed(() => activeAlarms.value.filter(a => a.level === 'critical').length)
 
-const connText = computed(() => rt.mode === 'ws' ? 'WS 已连接' : rt.mode === 'polling' ? '降级轮询 3s' : '连接断开')
+const connText = computed(() => rt.mode === 'ws' ? 'WS 已连接' : rt.mode === 'polling' ? `降级轮询 ${rt.pollIntervalMs / 1000}s` : '连接断开')
 const connClass = computed(() => rt.mode === 'ws' ? '' : rt.mode === 'polling' ? 'warn' : 'bad')
 
 function onSearch () {
@@ -62,7 +67,7 @@ onMounted(async () => {
   try {
     const res = await api.profile()
     profile.value = res.data
-  } catch (e) { /* mock 不会失败 */ }
+  } catch (e) { console.warn('[rcs] 读取 profile 失败', e) }
   window.addEventListener('click', closeConn)
 })
 onBeforeUnmount(() => {
@@ -83,7 +88,7 @@ function closeConn (e) {
       </div>
       <div class="brand-name">
         <b>中力 RCS 调度系统</b>
-        <span>v1.0 PROTOTYPE / {{ currentMap.code }}</span>
+        <span>v1.0 · {{ currentMap.code }}</span>
       </div>
 
       <div class="selectors">
@@ -136,6 +141,14 @@ function closeConn (e) {
             </button>
             <button class="btn ghost" style="width:100%;justify-content:flex-start" @click="doDrop">模拟断线（4.5s 自动重连）</button>
             <button class="btn ghost" style="width:100%;justify-content:flex-start" @click="manualReconnect">立即重连并续传</button>
+            <div class="poll-cfg">
+              <span class="micro">降级轮询周期</span>
+              <select class="select" :value="rt.pollIntervalMs" @change="setPollInterval(Number($event.target.value))">
+                <option :value="3000">3s（默认）</option>
+                <option :value="5000">5s</option>
+                <option :value="10000">10s</option>
+              </select>
+            </div>
             <div class="conn-meta mono">
               mode={{ rt.mode }} · lastEventId={{ rt.lastEventId.slice(0, 12) }}…<br />
               msg/s≈{{ rt.msgPerSec }} · 累计 {{ rt.eventSeq }}
@@ -161,7 +174,7 @@ function closeConn (e) {
 
     <aside class="rail">
       <button
-        v-for="n in nav" :key="n.to"
+        v-for="n in visibleNav" :key="n.to"
         class="rail-btn" :class="{ active: route.path === n.to }"
         :title="n.label" @click="router.push(n.to)"
       >
@@ -190,7 +203,7 @@ function closeConn (e) {
 
     <ToastHost />
 
-    <Drawer v-if="app.specOpen" title="原型说明 · 页面清单" subtitle="RCS v1.0 · 关键页面交互原型（Mock 数据，不连后端）" width="600px" @close="app.specOpen = false">
+    <Drawer v-if="app.specOpen" title="页面清单与接口依赖" subtitle="RCS v1.0 · 真实 BFF（JWT + /api/v1 + /ws/v1）" width="600px" @close="app.specOpen = false">
       <div class="sec-title">页面清单与接口依赖</div>
       <table class="tbl">
         <thead><tr><th>页面</th><th>路由</th><th>主要接口</th><th>覆盖需求</th></tr></thead>
@@ -198,7 +211,10 @@ function closeConn (e) {
           <tr><td class="strong">实时监控</td><td class="mono">#/monitor</td><td class="mono">WS /ws/v1、GET /overview、/vehicles、/elevators、/areas</td><td class="mono">UI-002/011、FLR-006、ARE-004、SCH-003</td></tr>
           <tr><td class="strong">任务中心</td><td class="mono">#/tasks</td><td class="mono">GET /tasks、/tasks/{id}、POST cancel / priority / manual-finish、/tasks/export</td><td class="mono">UI-003、EXT-003/005、SCH-007、FLR-007</td></tr>
           <tr><td class="strong">地图编辑</td><td class="mono">#/map-editor</td><td class="mono">GET/PUT /maps/{id}/graph、POST validate / publish / rollback、GET versions</td><td class="mono">MAP-003/004/005/006/009、UI-006</td></tr>
-          <tr><td class="strong">告警中心</td><td class="mono">#/alarms</td><td class="mono">GET /alarms、POST ack / close、GET/PATCH /alarm-rules</td><td class="mono">UI-007、NET-003/004/005</td></tr>
+          <tr><td class="strong">告警中心</td><td class="mono">#/alarms</td><td class="mono">GET /alarms/{id}、POST ack/suppress/notify/close、/alarms/export、/alarm-rules</td><td class="mono">UI-007、NET-003/004/005</td></tr>
+          <tr><td class="strong">车辆管理</td><td class="mono">#/vehicles</td><td class="mono">GET /vehicles、/vehicles/{id}、POST /control</td><td class="mono">UI-004、VEH-007</td></tr>
+          <tr><td class="strong">资源管理</td><td class="mono">#/resources</td><td class="mono">GET /resources、/elevators；POST release/disable/reset</td><td class="mono">UI-005、RES-008、FLR-006</td></tr>
+          <tr><td class="strong">系统设置</td><td class="mono">—</td><td class="mono">GET/PUT /config、GET /audit 未实现</td><td class="mono">UI-009（缺口，见交付报告）</td></tr>
         </tbody>
       </table>
 
@@ -213,12 +229,12 @@ function closeConn (e) {
         <div class="full"><div class="k">电梯阶段 7</div><div class="v mono">call / door_open / enter_done / door_close / arrive / door_open_exit / exit_done</div></div>
       </div>
 
-      <div class="sec-title">演示说明</div>
+      <div class="sec-title">运行说明</div>
       <div class="danger-box">
         <Glyph name="info" :size="14" />
         <div>
-          数据为前端 Mock（584 台车辆、870 条任务、56 条告警），用于验证信息架构与交互路径；真实联调需按 api-contract.md 接入 BFF。
-          500 车渲染、分页、幂等、状态机均以前端模拟方式呈现，性能判定以真实后端压测为准。
+          本页已接入真实 BFF：启动时自动以 ops.wang 登录，数据来自 PostgreSQL，实时通道为 /ws/v1（ticket），
+          WS 不可用时按 ≥3s 轮询 /api/v1/realtime/snapshot?since=。左右数据规模（500 车）以当前地图运行态为准。
         </div>
       </div>
       <div class="flex wrap">
@@ -226,7 +242,7 @@ function closeConn (e) {
         <span class="chip">Vite 6</span>
         <span class="chip">Canvas 2D</span>
         <span class="chip amber">ENUM 唯一出处</span>
-        <span class="chip green">原型 v1.0</span>
+        <span class="chip green">真实 BFF v1.0</span>
       </div>
     </Drawer>
   </div>
@@ -239,6 +255,8 @@ function closeConn (e) {
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); padding: 4px;
 }
 .conn-menu .btn { height: 26px; font-size: 11px; }
+.poll-cfg { display: flex; align-items: center; gap: 6px; padding: 5px 9px; border-top: 1px solid var(--line-soft); }
+.poll-cfg .select { height: 22px; font-size: 10px; margin-left: auto; }
 .conn-meta { padding: 7px 9px; font-size: 9px; color: var(--text-mute); line-height: 1.6; border-top: 1px solid var(--line-soft); margin-top: 4px; }
 .rail-badge {
   position: absolute; top: 4px; right: 6px; min-width: 14px; height: 14px;
