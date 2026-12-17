@@ -37,7 +37,8 @@ func (p *Plugin) Meta() algo.Meta {
 }
 
 // Params 实现 algo.Plugin，字段与契约 4.6 对齐；maxExpansions 为实现补充的
-// 搜索上界（契约 7.4 要求所有循环有上界）。
+// 搜索上界（契约 7.4 要求所有循环有上界）。cacheTTLSec 属宿主参数，按裁定 G-10
+// 不在插件参数中声明。
 func (p *Plugin) Params() []algo.ParamSpec {
 	return []algo.ParamSpec{
 		{Key: "lengthWeight", Type: "float", Default: 1.0, Min: algo.Float64(0), Max: algo.Float64(10), Title: "长度权重", HotReload: true},
@@ -48,7 +49,6 @@ func (p *Plugin) Params() []algo.ParamSpec {
 		{Key: "elevatorWaitWeight", Type: "float", Default: 1.0, Min: algo.Float64(0), Max: algo.Float64(10), Title: "电梯等待权重", HotReload: true},
 		{Key: "reverseWeight", Type: "float", Default: 5.0, Min: algo.Float64(0), Max: algo.Float64(20), Title: "掉头惩罚", HotReload: true},
 		{Key: "maxDetourRatio", Type: "float", Default: defMaxDetourRatio, Min: algo.Float64(1), Max: algo.Float64(3), Title: "绕行上限（相对最短路）", Unit: "倍", HotReload: true},
-		{Key: "cacheTTLSec", Type: "int", Default: 5, Min: algo.Float64(1), Max: algo.Float64(60), Title: "路径缓存 TTL（宿主使用）", Unit: "s", HotReload: true},
 		{Key: "maxWaypoints", Type: "int", Default: defMaxWaypoints, Min: algo.Float64(2), Max: algo.Float64(16), Title: "途经点上限", Unit: "个", HotReload: false},
 		{Key: "maxExpansions", Type: "int", Default: defMaxExpansions, Min: algo.Float64(1000), Max: algo.Float64(2000000), Title: "单腿搜索扩展节点上限", Unit: "节点", HotReload: false},
 	}
@@ -97,6 +97,9 @@ func (p *Plugin) Plan(ctx context.Context, in *algo.PlanInput) (*algo.PlanOutput
 		}
 		from := in.Waypoints[i].Station.StationID
 		to := in.Waypoints[i+1].Station.StationID
+		if err := ensureElevatorFor(in, from, to); err != nil {
+			return nil, err
+		}
 		leg, err := runSearch(ctx, in, cm, elevators, from, to, maxExpand)
 		if err != nil {
 			return nil, err
@@ -279,6 +282,67 @@ func avoidedCongestion(in *algo.PlanInput, segments []algo.PlanSegment) int {
 		}
 	}
 	return n
+}
+
+// ensureElevatorFor 裁定 G-12：跨层腿在搜索前检查是否存在“有 ElevatorOption
+// 且可用”的电梯；缺失视为不可用，全部不可用时返回 ErrNoPath("无可用电梯")。
+func ensureElevatorFor(in *algo.PlanInput, from, to string) error {
+	fromRef, ok := in.Graph.Station(from)
+	if !ok {
+		return nil // 由 runSearch 给出“起点站点不存在”
+	}
+	toRef, ok := in.Graph.Station(to)
+	if !ok {
+		return nil
+	}
+	if fromRef.FloorID == 0 || toRef.FloorID == 0 || fromRef.FloorID == toRef.FloorID {
+		return nil
+	}
+	if usableElevatorFor(in, fromRef.FloorID, toRef.FloorID) {
+		return nil
+	}
+	return &algo.NoPathError{
+		Reason: "无可用电梯",
+		Detail: map[string]string{"fromFloor": fmt.Sprint(fromRef.FloorID), "toFloor": fmt.Sprint(toRef.FloorID)},
+	}
+}
+
+// usableElevatorFor 判断是否存在覆盖 from→to 且带有可用 ElevatorOption 的连接器。
+func usableElevatorFor(in *algo.PlanInput, from, to int) bool {
+	opts := make(map[string]algo.ElevatorOption, len(in.Elevators))
+	for _, e := range in.Elevators {
+		opts[e.ElevatorID] = e
+	}
+	for _, c := range in.Graph.Connectors() {
+		if c.Type != "elevator" {
+			continue
+		}
+		opt, ok := opts[c.ID]
+		if !ok || elevatorUnavailable(opt.State) {
+			continue
+		}
+		floors := opt.ServedFloors
+		if len(floors) == 0 {
+			for f := range c.Halls {
+				floors = append(floors, f)
+			}
+		}
+		if !containsInt(floors, from) || !containsInt(floors, to) {
+			continue
+		}
+		if connectorStation(c, from) == "" || connectorStation(c, to) == "" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func connectorStation(c algo.ConnectorView, floor int) string {
+	if s := c.Halls[floor]; s != "" {
+		return s
+	}
+	return c.Inside[floor]
 }
 
 func availableElevators(options []algo.ElevatorOption, from, to int) int {

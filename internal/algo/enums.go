@@ -33,11 +33,10 @@ const (
 	LockModeExclusive = "exclusive"
 	LockModeShared    = "shared"
 
-	DenialResourceBusy   = "resource_busy"
-	DenialPriorityLower  = "priority_lower"
-	DenialDeadlockAvoid  = "deadlock_avoid"
-	DenialCapacityFull   = "capacity_full"
-	DenialOneWayConflict = "oneway_conflict"
+	DenialResourceBusy  = "resource_busy"
+	DenialPriorityLower = "priority_lower"
+	DenialDeadlockAvoid = "deadlock_avoid"
+	DenialCapacityFull  = "capacity_full"
 
 	PlanReasonRoadClassPreferred = "road_class_preferred"
 	PlanReasonDetourCongestion   = "detour_congestion"

@@ -77,7 +77,8 @@ cost = w_time · EstRideSec + w_elevator_wait · EstWaitSec
 eta  = EstWaitSec + EstRideSec
 ```
 
-- 电梯 `fault/offline/disabled` 不可选；`Elevators` 缺失该 ID 时视为可用，等待/乘梯取兜底 15s/10s（G-12）。
+- 电梯 `fault/offline/disabled` 不可选；**`Elevators` 缺失该 ID 视为不可用**（裁定 G-12，unknown ≠ available），对应连接器直接跳过；若跨层腿不存在任何“有 Option 且可用”的电梯，返回 `ErrNoPath{Reason:"无可用电梯"}`。
+- 兜底常量 15s/10s 仅用于“电梯存在但 `EstWaitSec/EstRideSec` 为 0”的估计补齐，不用于缺失电梯。
 - 多部电梯可达时 A* 自然比较各自 `cost`，输出 `elevator_low_wait` 理由。
 
 ### 3.4 绕行上限
@@ -133,7 +134,7 @@ eta  = EstWaitSec + EstRideSec
 | 不连通/全部封锁 | `NoPathError{无可达路径（不连通或被封锁）}` |
 | 途经点少于 2 / 超过 `maxWaypoints` | 入参错误（非无解） |
 | 电梯全部故障/离线 | 跨层不可达 → `NoPathError` |
-| 电梯未在 `Elevators` 中 | 按可用处理，兜底等待/乘梯时间 |
+| 电梯未在 `Elevators` 中 | 视为不可用，跳过；跨层时若无可用的带 Option 电梯 → `NoPathError{无可用电梯}` |
 | 终点在另一层但无电梯 | `NoPathError` |
 | `CostWeight=0` | 视为 1，避免整条边零代价 |
 | `LengthM<=0`/NaN | 该边不可用 |
@@ -153,11 +154,12 @@ eta  = EstWaitSec + EstRideSec
 | elevatorWaitWeight | float | 1.0 | 0–10 | 是 | 电梯等待权重 |
 | reverseWeight | float | 5.0 | 0–20 | 是 | 掉头惩罚（>120°） |
 | maxDetourRatio | float | 1.5 | 1.0–3.0 | 是 | 绕行上限（相对仅长度最短路） |
-| cacheTTLSec | int | 5 | 1–60 | 是 | **宿主**缓存 TTL，插件不实现缓存 |
 | maxWaypoints | int | 8 | 2–16 | 否 | 途经点上限 |
 | maxExpansions | int | 200000 | 1000–2000000 | 否 | 实现补充：单腿扩展上限 |
 
 调参建议：现场道路窄、拥堵多时提高 `congestionWeight`；车端转弯困难时提高 `turnWeight/reverseWeight`；需要严格主干时提高 `roadClassWeight`；`maxDetourRatio` 降低可抑制“为躲轻微拥堵的长绕行”。
+
+> `cacheTTLSec` 按裁定 G-10 属**宿主参数**，不在插件 `Params()` 中声明（`Params()` 快照断言已覆盖），缓存 TTL 与失效由宿主按 `MapVersion` 管理。
 
 ## 8. 失败与降级
 
@@ -165,8 +167,8 @@ eta  = EstWaitSec + EstRideSec
 
 ## 9. 测试与基准
 
-夹具覆盖：同层最短路、主干优先、拥堵绕行、封锁改道、全封锁、单向边、动态禁行车型、静态车型限制、跨层单梯、双梯择优、电梯故障切换、全部故障、多途经点顺序、途经点超限、终点不存在、起点封锁、结果确定性、取消上下文、段汇总一致性。每个成功输出均通过 `algo.ValidatePlan`（PH-1～PH-9）。
+夹具覆盖：同层最短路、主干优先、拥堵绕行、封锁改道、全封锁、单向边、动态禁行车型、静态车型限制、跨层单梯、双梯择优、电梯故障切换、全部故障、**Elevators 为空 → 无可用电梯**、**单梯缺失改用另一部**、**唯一电梯缺失无解**、多途经点顺序、途经点超限、终点不存在、起点封锁、结果确定性、取消上下文、段汇总一致性、**Params 不含 cacheTTLSec**。每个成功输出均通过 `algo.ValidatePlan`（PH-1～PH-9）。
 
-## 10. 相关契约缺口
+## 10. 相关契约缺口（v1.1 已裁定）
 
-G-03（GraphView 形式）、G-04（双向边反向）、G-05（尺寸约束无字段）、G-10（cacheTTLSec）、G-11（无 ValidUntil）、G-12（电梯状态缺失）、G-13（电梯代价归属）、G-14（连接器移位表示）、G-15（绕行基线口径）、G-16（ALT 与无缓存冲突）。详见 [README 第 5 节](README.md#5-契约缺口与冲突不擅自修改契约)。
+G-03/G-04/G-05/G-11/G-13/G-14/G-15/G-16 接受实现口径；**G-12（电梯缺失=不可用）与 G-10（移除 cacheTTLSec）已按裁定修改代码**。详见 [README 第 5 节](README.md#5-契约缺口与冲突不擅自修改契约)。

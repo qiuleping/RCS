@@ -263,6 +263,68 @@ func TestPlanFixtures(t *testing.T) {
 		}
 	})
 
+	t.Run("Elevators为空视为无可用电梯", func(t *testing.T) {
+		g := twoFloor()
+		in := planInput(g, "S", "G")
+		in.Elevators = nil
+		_, err := p.Plan(context.Background(), in)
+		if !algo.IsNoPath(err) {
+			t.Fatalf("期望 ErrNoPath，实际 %v", err)
+		}
+		if !strings.Contains(err.Error(), "无可用电梯") {
+			t.Fatalf("无解原因应为“无可用电梯”，实际 %v", err)
+		}
+	})
+
+	t.Run("单梯缺失时改用另一部", func(t *testing.T) {
+		g := twoFloor()
+		in := planInput(g, "S", "G")
+		// 仅提供 EL-1，EL-2 视为不可用，不得生成含缺失梯的路径
+		in.Elevators = elevatorOptions(map[string]float64{"EL-1": 12}, nil)
+		out, err := p.Plan(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.ElevatorChoices) != 1 || out.ElevatorChoices[0].ElevatorID != "EL-1" {
+			t.Fatalf("应改用 EL-1，实际 %+v", out.ElevatorChoices)
+		}
+		if err := algo.ValidatePlan(in, out); err != nil {
+			t.Fatalf("校验失败: %v", err)
+		}
+	})
+
+	t.Run("唯一电梯缺失无解", func(t *testing.T) {
+		g := newGraph()
+		g.addStation("S", 1, 0, 0)
+		g.addStation("H1", 1, 10, 0)
+		g.addStation("H2", 2, 10, 0)
+		g.addStation("G", 2, 20, 0)
+		g.addEdge("E-S-H1", "S", "H1", edgeOpt{length: 10})
+		g.addEdge("E-H2-G", "H2", "G", edgeOpt{length: 10})
+		g.addConnector("EL-1", map[int]string{1: "H1", 2: "H2"}, []int{1, 2})
+		in := planInput(g, "S", "G")
+		in.Elevators = nil
+		_, err := p.Plan(context.Background(), in)
+		if !algo.IsNoPath(err) || !strings.Contains(err.Error(), "无可用电梯") {
+			t.Fatalf("期望“无可用电梯”无解，实际 %v", err)
+		}
+	})
+
+	t.Run("参数不含宿主缓存TTL", func(t *testing.T) {
+		keys := map[string]bool{}
+		for _, spec := range p.Params() {
+			keys[spec.Key] = true
+		}
+		if keys["cacheTTLSec"] {
+			t.Fatal("按裁定 G-10，Params() 不得声明 cacheTTLSec")
+		}
+		for _, want := range []string{"lengthWeight", "timeWeight", "roadClassWeight", "congestionWeight", "turnWeight", "elevatorWaitWeight", "reverseWeight", "maxDetourRatio", "maxWaypoints"} {
+			if !keys[want] {
+				t.Fatalf("缺少契约参数 %s", want)
+			}
+		}
+	})
+
 	t.Run("多途经点顺序", func(t *testing.T) {
 		g := simpleFloor()
 		in := planInput(g, "S", "G")

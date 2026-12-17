@@ -384,8 +384,6 @@ func reasonText(code string) string {
 		return "容量已满"
 	case algo.DenialDeadlockAvoid:
 		return "为避免死锁"
-	case algo.DenialOneWayConflict:
-		return "单向冲突"
 	default:
 		return "资源被占用"
 	}

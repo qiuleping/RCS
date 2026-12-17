@@ -199,8 +199,8 @@ func elevatorServes(options []ElevatorOption, id string, from, to int) bool {
 		}
 		return true
 	}
-	// 契约未要求 Elevators 必须覆盖全部电梯；缺失时以 ConnectorView 为准。
-	return true
+	// 裁定 G-12：Elevators 缺失 = 不可用（unknown ≠ available）。
+	return false
 }
 
 // servicesFloorByStation 校验电梯选择的厅/梯内站点与相邻段端点一致。

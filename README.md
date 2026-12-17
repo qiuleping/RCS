@@ -24,7 +24,7 @@ go test ./... -count=1
 go test ./... -run '^$' -bench . -benchtime=20x
 ```
 
-基准（Go 1.25.1，AMD EPYC 9Y24 单线程）：派单 200 候选 ≈0.13ms；路径 10k 站点 ≈28ms、跨 3 层 ≈16ms；管制 2000 竞争者 ≈2.9ms；充电 50 桩 ≈0.01ms。
+基准（Go 1.25.1，AMD EPYC 9Y24 单线程）：派单 200 候选 ≈0.10ms；路径 10k 站点 ≈25ms、跨 3 层 ≈15ms；管制 2000 竞争者 ≈2.3ms；充电 50 桩 ≈0.007ms。
 
 ## 文档
 
@@ -34,7 +34,7 @@ go test ./... -run '^$' -bench . -benchtime=20x
 - [交通管制](docs/algo/traffic.md)
 - [充电策略](docs/algo/charging.md)
 
-上游契约：`algorithm-contracts.md`（RCS-ALG-CT-001）。契约缺口与冲突已在文档中逐条列出，实现未擅自修改契约。
+上游契约：`algorithm-contracts.md`（RCS-ALG-CT-001 v1.1）。28 项缺口已由架构师裁定，其中 G-12（电梯缺失=不可用）、G-10（插件不声明 cacheTTLSec）与 G-17 常量清理已落实到代码；实现未修改契约。
 
 ## 边界
 

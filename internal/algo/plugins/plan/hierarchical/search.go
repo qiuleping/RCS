@@ -343,7 +343,11 @@ func (s *searcher) elevatorMoves(station string, floor int) []move {
 			continue
 		}
 		opt, found := s.elevators[c.ID]
-		if found && elevatorUnavailable(opt.State) {
+		if !found {
+			// 裁定 G-12：Elevators 缺失 = 不可用，禁止用默认等待/乘梯时间兜底。
+			continue
+		}
+		if elevatorUnavailable(opt.State) {
 			continue
 		}
 		for _, f := range servedFloors(c) {
@@ -360,15 +364,13 @@ func (s *searcher) elevatorMoves(station string, floor int) []move {
 			if _, ok := s.graph.Station(target); !ok {
 				continue
 			}
-			wait, ride := defaultElevatorWaitSec, defaultElevatorRideSec
-			if found {
-				wait, ride = opt.EstWaitSec, opt.EstRideSec
-				if wait < 0 {
-					wait = 0
-				}
-				if ride < 0 {
-					ride = 0
-				}
+			// 裁定 G-12：兜底常量仅用于“电梯存在但估计值为 0”的补齐。
+			wait, ride := opt.EstWaitSec, opt.EstRideSec
+			if wait <= 0 {
+				wait = defaultElevatorWaitSec
+			}
+			if ride <= 0 {
+				ride = defaultElevatorRideSec
 			}
 			inside := c.Inside[f]
 			if inside == "" {
