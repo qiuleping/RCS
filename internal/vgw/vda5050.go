@@ -712,12 +712,16 @@ func (a *VDAAdapter) routeVDACommand(ctx context.Context, mapID string, env cmdE
 		switch str(env.Payload, "command") {
 		case "pause":
 			action = "startPause"
-		case "resume":
+		case "resume", "auto":
 			action = "stopPause"
-		case "cancel_task", "stop":
+		case "cancel_task":
 			action = "cancelOrder"
-		case "to_charge", "charge":
+		case "to_charge":
 			action = "startCharging"
+		case "to_standby":
+			action = "startPause"
+		case "manual":
+			action = "startPause"
 		}
 		if action == "" {
 			return

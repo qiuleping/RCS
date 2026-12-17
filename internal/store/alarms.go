@@ -30,9 +30,11 @@ type Alarm struct {
 	ClosedBy    string     `json:"closedBy"`
 	ClosedAt    *time.Time `json:"closedAt"`
 	CloseReason string     `json:"closeReason"`
+	SuppressedUntil *time.Time `json:"suppressedUntil,omitempty"`
 }
 
 type AlarmLog struct {
+	ID       int64          `json:"id"`
 	Action   string         `json:"action"`
 	Operator string         `json:"operator"`
 	At       time.Time      `json:"at"`
@@ -40,17 +42,21 @@ type AlarmLog struct {
 }
 
 type AlarmNotify struct {
-	Channel   string     `json:"channel"`
+	ID        int64      `json:"id"`
+	ChannelID string     `json:"channelId"`
+	Channel   string     `json:"channelName"`
 	Type      string     `json:"type"`
 	State     string     `json:"state"`
 	Attempts  int        `json:"attempts"`
 	LastError string     `json:"lastError"`
+	CreatedAt *time.Time `json:"createdAt"`
 	SentAt    *time.Time `json:"sentAt"`
 }
 
 type AlarmDetail struct {
 	Alarm
-	Logs   []AlarmLog    `json:"logs"`
+	Rule   *AlarmRule   `json:"rule"`
+	Logs   []AlarmLog   `json:"logs"`
 	Notify []AlarmNotify `json:"notify"`
 }
 
@@ -75,13 +81,14 @@ const alarmSelect = `
 	       COALESCE(a.task_id::text,''), a.title,
 	       CASE WHEN jsonb_typeof(a.detail)='string' THEN a.detail #>> '{}' ELSE COALESCE(a.detail->>'message', a.detail::text) END,
 	       a.status, a.first_at, a.last_at, a.count, COALESCE(a.acked_by,''), a.acked_at,
-	       COALESCE(a.closed_by,''), a.closed_at, COALESCE(a.close_reason,'')
+	       COALESCE(a.closed_by,''), a.closed_at, COALESCE(a.close_reason,''), a.suppressed_until
 	FROM rcs.alarm a`
 
 func scanAlarm(row pgx.Row) (*Alarm, error) {
 	var a Alarm
 	if err := row.Scan(&a.ID, &a.RuleID, &a.MapID, &a.Level, &a.ObjectType, &a.ObjectID, &a.TaskID, &a.Title,
-		&a.Detail, &a.Status, &a.FirstAt, &a.LastAt, &a.Count, &a.AckedBy, &a.AckedAt, &a.ClosedBy, &a.ClosedAt, &a.CloseReason); err != nil {
+		&a.Detail, &a.Status, &a.FirstAt, &a.LastAt, &a.Count, &a.AckedBy, &a.AckedAt, &a.ClosedBy, &a.ClosedAt, &a.CloseReason,
+		&a.SuppressedUntil); err != nil {
 		return nil, err
 	}
 	a.ObjectLabel = alarmObjectLabel(a.ObjectType, a.ObjectID)
@@ -172,14 +179,24 @@ func (s *Store) GetAlarm(ctx context.Context, id string) (*AlarmDetail, error) {
 		return nil, err
 	}
 	d := &AlarmDetail{Alarm: *a}
-	rows, err := s.PG.Query(ctx, `SELECT action,COALESCE(operator,''),occurred_at,detail FROM rcs.alarm_event WHERE alarm_id=$1 ORDER BY occurred_at`, id)
+	if a.RuleID != "" {
+		for _, r := range mustRules(ctx, s) {
+			if r.ID == a.RuleID {
+				rr := r
+				d.Rule = &rr
+				break
+			}
+		}
+	}
+	rows, err := s.PG.Query(ctx, `SELECT id,action,COALESCE(operator,''),occurred_at,detail FROM rcs.alarm_event
+		WHERE alarm_id=$1 ORDER BY occurred_at DESC LIMIT 200`, id)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var l AlarmLog
 		var detail []byte
-		if err := rows.Scan(&l.Action, &l.Operator, &l.At, &detail); err != nil {
+		if err := rows.Scan(&l.ID, &l.Action, &l.Operator, &l.At, &detail); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -187,15 +204,15 @@ func (s *Store) GetAlarm(ctx context.Context, id string) (*AlarmDetail, error) {
 		d.Logs = append(d.Logs, l)
 	}
 	rows.Close()
-	rows, err = s.PG.Query(ctx, `SELECT c.name, c.type, r.state, r.attempts, COALESCE(r.last_error,''), r.sent_at
+	rows, err = s.PG.Query(ctx, `SELECT r.id, c.id::text, c.name, c.type, r.state, r.attempts, COALESCE(r.last_error,''), r.created_at, r.sent_at
 		FROM rcs.notify_record r JOIN rcs.notify_channel c ON c.id=r.channel_id
-		WHERE r.alarm_id=$1 ORDER BY r.created_at`, id)
+		WHERE r.alarm_id=$1 ORDER BY r.created_at DESC LIMIT 100`, id)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var n AlarmNotify
-		if err := rows.Scan(&n.Channel, &n.Type, &n.State, &n.Attempts, &n.LastError, &n.SentAt); err != nil {
+		if err := rows.Scan(&n.ID, &n.ChannelID, &n.Channel, &n.Type, &n.State, &n.Attempts, &n.LastError, &n.CreatedAt, &n.SentAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -271,15 +288,23 @@ func (s *Store) CloseAlarm(ctx context.Context, id, reason, actor, ip, ua string
 }
 
 func (s *Store) SuppressAlarm(ctx context.Context, id string, seconds int, actor, ip, ua string) (*Alarm, error) {
+	if seconds < 60 {
+		seconds = 60
+	}
 	if err := s.Tx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE rcs.alarm SET status='suppressed' WHERE id=$1 AND status <> 'closed'`, id); err != nil {
+		tag, err := tx.Exec(ctx, `UPDATE rcs.alarm SET status='suppressed', suppressed_until=now()+make_interval(secs => $2)
+			WHERE id=$1 AND status <> 'closed'`, id, seconds)
+		if err != nil {
 			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("%w: 告警不存在或已关闭", ErrConflict)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail) VALUES ($1,'suppress',$2,$3)`,
-			id, actor, marshal(map[string]any{"seconds": seconds})); err != nil {
+			id, actor, marshal(map[string]any{"durationSec": seconds, "suppressedUntil": time.Now().Add(time.Duration(seconds) * time.Second).Format(time.RFC3339)})); err != nil {
 			return err
 		}
-		return InsertAudit(ctx, tx, actor, "alarm.suppress", "alarm", id, nil, map[string]any{"seconds": seconds}, "", ip, ua)
+		return InsertAudit(ctx, tx, actor, "alarm.suppress", "alarm", id, nil, map[string]any{"durationSec": seconds}, "", ip, ua)
 	}); err != nil {
 		return nil, err
 	}
@@ -288,6 +313,124 @@ func (s *Store) SuppressAlarm(ctx context.Context, id string, seconds int, actor
 		return nil, err
 	}
 	return &d.Alarm, nil
+}
+
+// NotifyAlarm 人工指定通知渠道补发：渠道名不存在/停用返回冲突，记录 pending 由 worker 外发（C-02）。
+func (s *Store) NotifyAlarm(ctx context.Context, id string, channels []string, reason, actor string) ([]int64, error) {
+	var ids []int64
+	if err := s.Tx(ctx, func(tx pgx.Tx) error {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM rcs.alarm WHERE id=$1)`, id).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+		var channelIDs []string
+		if len(channels) == 0 {
+			rows, err := tx.Query(ctx, `SELECT id::text FROM rcs.notify_channel WHERE is_enabled ORDER BY name`)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var cid string
+				if rows.Scan(&cid) == nil {
+					channelIDs = append(channelIDs, cid)
+				}
+			}
+			rows.Close()
+			if len(channelIDs) == 0 {
+				return conflictf("无可用通知渠道")
+			}
+		} else {
+			for _, name := range channels {
+				var cid string
+				if err := tx.QueryRow(ctx, `SELECT id::text FROM rcs.notify_channel WHERE (name=$1 OR id::text=$1) AND is_enabled`, name).Scan(&cid); err != nil {
+					if pgErrNotFound(err) {
+						return conflictf("通知渠道 %s 不存在或已停用", name)
+					}
+					return err
+				}
+				channelIDs = append(channelIDs, cid)
+			}
+		}
+		for _, cid := range channelIDs {
+			var nid int64
+			if err := tx.QueryRow(ctx, `INSERT INTO rcs.notify_record (alarm_id,channel_id,state,attempts)
+				VALUES ($1,$2,'pending',0) RETURNING id`, id, cid).Scan(&nid); err != nil {
+				return err
+			}
+			ids = append(ids, nid)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail) VALUES ($1,'notify',$2,$3)`,
+			id, actor, marshal(map[string]any{"channels": channels, "reason": reason, "manual": true})); err != nil {
+			return err
+		}
+		return InsertAudit(ctx, tx, actor, "alarm.notify", "alarm", id, nil,
+			map[string]any{"channels": channels, "reason": reason}, reason, "", "")
+	}); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// PendingNotification 是待外发通知记录（worker 外发，失败按 max_retry 重试）。
+type PendingNotification struct {
+	ID        int64
+	AlarmID   string
+	Title     string
+	Detail    string
+	Level     string
+	Channel   string
+	Type      string
+	URL       string
+	Headers   []byte
+	TimeoutMs int
+	MaxRetry  int
+	Attempts  int
+}
+
+func (s *Store) PendingNotifications(ctx context.Context, limit int) ([]PendingNotification, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.PG.Query(ctx, `SELECT n.id, n.alarm_id::text, a.title, a.level,
+		CASE WHEN jsonb_typeof(a.detail)='string' THEN a.detail #>> '{}' ELSE COALESCE(a.detail->>'message', a.detail::text) END,
+		c.name, c.type, c.url, c.headers, c.timeout_ms, c.max_retry, n.attempts
+		FROM rcs.notify_record n JOIN rcs.alarm a ON a.id=n.alarm_id JOIN rcs.notify_channel c ON c.id=n.channel_id
+		WHERE n.state='pending' AND c.is_enabled ORDER BY n.id LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PendingNotification
+	for rows.Next() {
+		var n PendingNotification
+		if err := rows.Scan(&n.ID, &n.AlarmID, &n.Title, &n.Level, &n.Detail, &n.Channel, &n.Type, &n.URL, &n.Headers,
+			&n.TimeoutMs, &n.MaxRetry, &n.Attempts); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// MarkNotification 回写外发结果；失败未达上限保持 pending 供下轮重试。
+func (s *Store) MarkNotification(ctx context.Context, id int64, state, errMsg string, attempts, maxRetry int) {
+	if state == "failed" && attempts < maxRetry {
+		_, _ = s.PG.Exec(ctx, `UPDATE rcs.notify_record SET state='pending', attempts=$2, last_error=$3 WHERE id=$1`, id, attempts, errMsg)
+		return
+	}
+	_, _ = s.PG.Exec(ctx, `UPDATE rcs.notify_record SET state=$2, attempts=$3, last_error=NULLIF($4,''),
+		sent_at=CASE WHEN $2='sent' THEN now() ELSE sent_at END WHERE id=$1`, id, state, attempts, errMsg)
+}
+
+func mustRules(ctx context.Context, s *Store) []AlarmRule {
+	list, err := s.ListAlarmRules(ctx)
+	if err != nil {
+		return nil
+	}
+	return list
 }
 
 func (s *Store) RetryNotify(ctx context.Context, id, channel, actor string) error {
@@ -449,11 +592,31 @@ func (s *Store) RaiseAlarm(ctx context.Context, in RaiseAlarmInput) (string, boo
 	return id, created, err
 }
 
-// ExpireSuppressed 将超过抑制窗口的 suppressed 告警恢复 active（NET-005）。
+// ExpireSuppressed 将到达 suppressed_until 的告警恢复 active（C-02/NET-005）。
 func (s *Store) ExpireSuppressed(ctx context.Context) error {
-	_, err := s.PG.Exec(ctx, `UPDATE rcs.alarm SET status='active'
-		WHERE status='suppressed' AND last_at < now() - interval '30 minutes'`)
-	return err
+	return s.Tx(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `UPDATE rcs.alarm SET status='active', suppressed_until=NULL
+			WHERE status='suppressed' AND (suppressed_until IS NULL OR suppressed_until <= now())
+			RETURNING id::text`)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+		for _, id := range ids {
+			if _, err := tx.Exec(ctx, `INSERT INTO rcs.alarm_event (alarm_id,action,operator,detail)
+				VALUES ($1,'unsuppress','system','{"reason":"屏蔽到期"}')`, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 var _ = json.Marshal

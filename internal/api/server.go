@@ -68,7 +68,15 @@ func (s *Server) Handler() http.Handler {
 
 	protected.HandleFunc("GET /api/v1/vehicles", s.handleListVehicles)
 	protected.HandleFunc("GET /api/v1/vehicles/{id}", s.handleGetVehicle)
+	protected.HandleFunc("GET /api/v1/vehicles/{id}/state-mapping", s.handleVehicleStateMapping)
 	protected.HandleFunc("POST /api/v1/vehicles/{id}/control", s.handleVehicleControl)
+	protected.HandleFunc("GET /api/v1/vehicle-types", s.handleListVehicleTypes)
+	protected.HandleFunc("PUT /api/v1/vehicle-types/{id}", s.handleUpdateVehicleType)
+	protected.HandleFunc("GET /api/v1/locations", s.handleListLocations)
+
+	protected.HandleFunc("GET /api/v1/config", s.handleGetConfig)
+	protected.HandleFunc("PUT /api/v1/config", s.handlePutConfig)
+	protected.HandleFunc("GET /api/v1/config/changes", s.handleConfigChanges)
 
 	protected.HandleFunc("GET /api/v1/tasks", s.handleListTasks)
 	protected.HandleFunc("GET /api/v1/tasks/export", s.handleExportTasks)
@@ -78,12 +86,14 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/tasks/{id}/manual-finish", s.handleManualFinish)
 
 	protected.HandleFunc("GET /api/v1/alarms", s.handleListAlarms)
+	protected.HandleFunc("GET /api/v1/alarms/export", s.handleExportAlarms)
 	protected.HandleFunc("GET /api/v1/alarms/{id}", s.handleGetAlarm)
 	protected.HandleFunc("POST /api/v1/alarms/{id}/ack", s.handleAckAlarm)
 	protected.HandleFunc("POST /api/v1/alarms/{id}/close", s.handleCloseAlarm)
 	protected.HandleFunc("POST /api/v1/alarms/{id}/suppress", s.handleSuppressAlarm)
 	protected.HandleFunc("POST /api/v1/alarms/{id}/notify", s.handleNotifyAlarm)
 	protected.HandleFunc("GET /api/v1/alarm-rules", s.handleListAlarmRules)
+	protected.HandleFunc("POST /api/v1/alarm-rules", s.handleCreateAlarmRule)
 	protected.HandleFunc("PATCH /api/v1/alarm-rules/{id}", s.handleUpdateAlarmRule)
 
 	protected.HandleFunc("GET /api/v1/resources", s.handleListResources)
@@ -94,9 +104,12 @@ func (s *Server) Handler() http.Handler {
 
 	protected.HandleFunc("GET /api/v1/elevators", s.handleListElevators)
 	protected.HandleFunc("GET /api/v1/elevators/{id}", s.handleGetElevator)
+	protected.HandleFunc("GET /api/v1/elevators/{id}/trips", s.handleElevatorTrips)
 	protected.HandleFunc("POST /api/v1/elevators/{id}/manual", s.handleManualElevator)
 
 	protected.HandleFunc("GET /api/v1/areas", s.handleListAreas)
+	protected.HandleFunc("PATCH /api/v1/areas/{id}", s.handleUpdateArea)
+	protected.HandleFunc("GET /api/v1/areas/{id}/vehicles", s.handleAreaVehicles)
 	protected.HandleFunc("POST /api/v1/areas/{id}/state", s.handleAreaState)
 
 	protected.HandleFunc("GET /api/v1/realtime/ticket", s.handleTicket)

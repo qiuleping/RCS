@@ -171,22 +171,30 @@ func (g *Gateway) handleCommand(ctx context.Context, mapID, raw string) {
 		switch command {
 		case "pause":
 			v.Status = "manual"
-		case "resume":
-			v.Status = "work"
-		case "stop":
-			v.Status = "idle"
-			v.Target = ""
-			v.TaskID = ""
+		case "resume", "auto":
+			if v.TaskID != "" {
+				v.Status = "work"
+			} else {
+				v.Status = "idle"
+			}
 		case "cancel_task":
 			v.Target = ""
 			v.TaskID = ""
-			v.Status = "work"
-		case "go_home":
-			v.Status = "transition"
-		case "clear_fault":
 			v.Status = "idle"
-		case "charge":
+		case "to_standby":
+			v.Target = ""
+			v.TaskID = ""
+			v.Status = "idle"
+		case "to_charge":
 			v.Status = "charging"
+			v.ChargeTo = 95
+			if params, ok := env.Payload["params"].(map[string]any); ok {
+				if target := intNum(params["targetSoc"]); target > 0 {
+					v.ChargeTo = target
+				}
+			}
+		case "manual":
+			v.Status = "manual"
 		}
 		ack(command, "acked", "")
 	}

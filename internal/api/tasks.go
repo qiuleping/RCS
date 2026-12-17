@@ -105,7 +105,7 @@ func (s *Server) handleTaskPriority(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !domain.Contains(domain.Priorities, req.Priority) {
-		httpx.Fail(w, r, httpx.Unprocessable("RCS-1002", "priority 取值非法"))
+		httpx.Fail(w, r, httpx.Unprocessable("RCS-1001", "priority 取值非法"))
 		return
 	}
 	task, err := s.Store.SetTaskPriority(r.Context(), r.PathValue("id"), req.Priority, httpx.Actor(r.Context()), "调整优先级为 "+req.Priority)

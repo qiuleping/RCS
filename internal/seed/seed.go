@@ -440,6 +440,19 @@ func (r *Runner) insertMap(ctx context.Context, tx pgx.Tx, demo *Demo, m DemoMap
 			e.ID, mapID, e.Code, e.ServedFloors, e.Capacity, e.CurrentFloor, e.DoorState, e.Direction, e.State, jsonBytes(e.TimeoutConfig)); err != nil {
 			return err
 		}
+		// 电梯通信态唯一来源 resource.comm_state（C-11）
+		comm := "online"
+		if e.State == "fault" {
+			comm = "fault"
+		} else if e.State == "offline" {
+			comm = "offline"
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO rcs.resource (map_id,type,code,floor_id,state,capacity,comm_state,attrs)
+			VALUES ($1,'elevator',$2,$3,$4,1,$5,'{}'::jsonb)
+			ON CONFLICT (map_id,type,code) DO UPDATE SET comm_state=EXCLUDED.comm_state, state=EXCLUDED.state`,
+			mapID, e.Code, e.CurrentFloor, defStr(e.State, "idle"), comm); err != nil {
+			return err
+		}
 	}
 	// 充电桩资源
 	for _, st := range g.Stations {

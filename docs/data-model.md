@@ -3,8 +3,9 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档编号 | RCS-DATA-001 |
-| 版本 | v1.0（方案稿，待评审确认） |
+| 版本 | v1.1（原型对齐裁定后修订；v1.0 为初版） |
 | 日期 | 2026-12-17 |
+| 对齐修订 | 依据 RCS-PROTO-ALIGN-001 裁定 C-02/C-11：`alarm` 增 `suppressed_until` 与时间索引；电梯通信态取 `resource.comm_state`（不新增列） |
 | 上游依据 | RCS-SRS-001 v1.0（含 3.7 数据分层原则、附录 A/B）、RCS-SCOPE-001 |
 | 配套文档 | [系统架构](architecture.md) ｜ [接口契约](api-contract.md) ｜ [算法契约](algorithm-contracts.md) ｜ [需求落位](traceability.md) |
 | 效力 | 本文件是 v1.0 表结构与 Redis 键的唯一事实源；迁移脚本以本文件为准，字段变更须同步修订 |
@@ -542,6 +543,8 @@ CREATE INDEX idx_trip_active ON rcs.elevator_trip (elevator_id, status)
   WHERE status IN ('running','suspended');
 ```
 
+**电梯通信态（裁定 C-11）**：`elevator` 表**不建** `comm_state` 列。电梯通信态唯一来源为 `resource.comm_state`（`resource.type='elevator'`），关联键 `(map_id, code)` 对应 `resource` 的 `UNIQUE (map_id, type, code)`；BFF/推送查询按此 join，避免双写不一致。电梯建模时须同步创建对应 `resource` 行（初始化第 7 步）。
+
 **占用语义**：`resource_occupancy` 的部分唯一索引保证"同一资源不同时被两车占用"（CHG-002 判据 1、RES-007），并发抢占时第二个事务直接违反唯一约束失败——**不依赖应用层判断**（NFR-009 判据 2）。
 
 ### 3.6 调度运行记录（owner：`dispatch` / `traffic` / `plan` / `algo`）
@@ -761,10 +764,12 @@ CREATE TABLE rcs.alarm (
   count        int NOT NULL DEFAULT 1,
   acked_by     text, acked_at timestamptz,
   closed_by    text, closed_at timestamptz,
-  close_reason text
+  close_reason text,
+  suppressed_until timestamptz                  -- 屏蔽到期时间（C-02）；到期由 worker 恢复 active
 );
 CREATE INDEX idx_alarm_active ON rcs.alarm (level, last_at DESC) WHERE status='active';
 CREATE INDEX idx_alarm_object ON rcs.alarm (object_type, object_id, last_at DESC);
+CREATE INDEX idx_alarm_time ON rcs.alarm (last_at DESC);   -- 告警导出/时间范围检索（C-13）
 
 CREATE TABLE rcs.alarm_event (
   id         bigserial,
@@ -1184,3 +1189,4 @@ GET cache:task:{id}
 | 版本 | 日期 | 变更人 | 变更内容 |
 | --- | --- | --- | --- |
 | v1.0 | 2026-12-17 | 架构师 | 首版：建模原则、ER、9 组表结构（含 DDL）、索引与分区、Redis 键清单与降级矩阵、一致性协议与巡检、生命周期、容量估算、初始化种子 |
+| v1.1 | 2026-12-17 | 架构师 | 原型对齐裁定：`alarm` 增 `suppressed_until`（C-02）与 `idx_alarm_time`（C-13）；明确电梯通信态取 `resource.comm_state`、不新增列（C-11）；初始化步骤补电梯资源行要求 |

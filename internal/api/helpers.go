@@ -19,6 +19,11 @@ func decodeLoose(r *http.Request, dst any) error {
 	return nil
 }
 
+// failDetail 输出带 detail 的错误（契约 7.2：校验清单/当前版本等结构化信息）。
+func failDetail(w http.ResponseWriter, r *http.Request, status int, code, message string, detail any) {
+	httpx.Fail(w, r, &httpx.APIError{Status: status, Code: code, Message: message, Detail: detail})
+}
+
 func queryList(r *http.Request, key string) []string {
 	var out []string
 	for _, v := range r.URL.Query()[key] {

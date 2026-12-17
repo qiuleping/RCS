@@ -151,7 +151,8 @@ func (s *Store) SetResourceState(ctx context.Context, id, state, actor, ip, ua s
 
 const elevatorSelect = `SELECT e.id::text, e.map_id::text, e.code, e.served_floors, e.capacity, COALESCE(e.current_floor,0),
 	COALESCE(e.door_state,'closed'), COALESCE(e.direction,'idle'), e.state,
-	CASE WHEN e.state='offline' THEN 'offline' ELSE 'online' END, e.timeout_config,
+	COALESCE((SELECT r.comm_state FROM rcs.resource r WHERE r.map_id=e.map_id AND r.type='elevator' AND r.code=e.code LIMIT 1),
+		CASE WHEN e.state='offline' THEN 'offline' WHEN e.state='fault' THEN 'fault' ELSE 'online' END), e.timeout_config,
 	COALESCE((SELECT st.station_id FROM rcs.map_station st WHERE st.map_id=e.map_id AND st.elevator_id=e.id::text AND st.type='elevator_hall' ORDER BY st.floor_id LIMIT 1),''),
 	COALESCE((SELECT st.station_id FROM rcs.map_station st WHERE st.map_id=e.map_id AND st.elevator_id=e.id::text AND st.type='elevator_inside' ORDER BY st.floor_id LIMIT 1),'')
 	FROM rcs.elevator e`
@@ -232,9 +233,8 @@ func (s *Store) ManualElevator(ctx context.Context, id, state, door, direction, 
 			return err
 		}
 		if phase != "" {
-			if _, err := tx.Exec(ctx, `UPDATE rcs.elevator SET timeout_config = jsonb_set(timeout_config, '{phase}', to_jsonb($2::text), true) WHERE id=$1`, id, phase); err != nil {
-				return err
-			}
+			// 人工阶段仅写审计与事件，phase 由 state 派生，不污染 timeout_config
+			_ = phase
 		}
 		if err := InsertAudit(ctx, tx, actor, "elevator.manual", "elevator", id,
 			map[string]any{"state": before.State, "floor": before.CurrentFloor},

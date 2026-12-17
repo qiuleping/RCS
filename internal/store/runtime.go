@@ -693,6 +693,148 @@ func (s *Store) ClearTaskWaitReason(ctx context.Context, taskID string) {
 	_, _ = s.PG.Exec(ctx, `UPDATE rcs.task SET wait_reason=NULL WHERE id=$1 AND wait_reason IS NOT NULL`, taskID)
 }
 
+// CreateAlarmRule 新增告警规则（NET-003）。
+func (s *Store) CreateAlarmRule(ctx context.Context, in map[string]any, actor string) (*AlarmRule, error) {
+	code := strOf(in["code"])
+	if code == "" {
+		return nil, conflictf("code 必填")
+	}
+	var id string
+	err := s.PG.QueryRow(ctx, `INSERT INTO rcs.alarm_rule (code,name,metric,operator,threshold,duration_sec,level,suppress_sec,escalate_sec,channels,is_enabled)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id::text`,
+		code, defaultStr(strOf(in["name"]), code), defaultStr(strOf(in["metric"]), code), defaultStr(strOf(in["operator"]), "gt"),
+		numOf(in["threshold"]), intOf(in["durationSec"], 0), defaultStr(strOf(in["level"]), "warn"),
+		intOf(in["suppressSec"], 300), intOf(in["escalateSec"], 600),
+		strSlice(in["channels"]), boolOf(in["isEnabled"], true)).Scan(&id)
+	if err != nil {
+		return nil, err
+	}
+	_ = InsertAudit(ctx, s.PG, actor, "alarm.rule.create", "alarm_rule", id, nil, in, "", "", "")
+	list, err := s.ListAlarmRules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].ID == id {
+			return &list[i], nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// ExportAlarms 导出告警（最多 50000 行，时间范围由 API 校验 ≤90 天）。
+func (s *Store) ExportAlarms(ctx context.Context, mapID string, from, to time.Time, levels, statuses []string, limit int) ([]Alarm, error) {
+	if limit <= 0 || limit > 50000 {
+		limit = 50000
+	}
+	sql := alarmSelect + ` WHERE ($1='' OR a.map_id::text=$1) AND ($2::timestamptz IS NULL OR a.last_at>=$2)
+		AND ($3::timestamptz IS NULL OR a.last_at<=$3) AND ($4::text[] IS NULL OR a.level=ANY($4))
+		AND ($5::text[] IS NULL OR a.status=ANY($5)) ORDER BY a.last_at DESC LIMIT $6`
+	var fromArg, toArg, levelArg, statusArg any
+	if !from.IsZero() {
+		fromArg = from
+	}
+	if !to.IsZero() {
+		toArg = to
+	}
+	if len(levels) > 0 {
+		levelArg = levels
+	}
+	if len(statuses) > 0 {
+		statusArg = statuses
+	}
+	rows, err := s.PG.Query(ctx, sql, mapID, fromArg, toArg, levelArg, statusArg, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Alarm
+	for rows.Next() {
+		a, err := scanAlarm(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *a)
+	}
+	return out, rows.Err()
+}
+
+// GetVehicleStateMapping 返回车型状态映射与最近内部状态（dic)。
+
+type VehicleStateMapping struct {
+	VehicleID      string         `json:"vehicleId"`
+	Code           string         `json:"code"`
+	TypeCode       string         `json:"typeCode"`
+	Protocol       string         `json:"protocol"`
+	InternalStatus string         `json:"internalStatus"`
+	ExternalStatus string         `json:"externalStatus"`
+	StateMap       map[string]any `json:"stateMap"`
+	UpdatedAt      string         `json:"updatedAt"`
+}
+
+func (s *Store) GetVehicleStateMapping(ctx context.Context, vehicleID string) (*VehicleStateMapping, error) {
+	var m VehicleStateMapping
+	var stateMap []byte
+	var updated time.Time
+	err := s.PG.QueryRow(ctx, `SELECT v.id::text, v.code, v.type_code, v.protocol, COALESCE(v.internal_status,''), v.status,
+		COALESCE(t.state_map,'{}'::jsonb), v.updated_at
+		FROM rcs.vehicle v LEFT JOIN rcs.vehicle_type t ON t.code=v.type_code WHERE v.id=$1`, vehicleID).
+		Scan(&m.VehicleID, &m.Code, &m.TypeCode, &m.Protocol, &m.InternalStatus, &m.ExternalStatus, &stateMap, &updated)
+	if pgErrNotFound(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = scanJSONB(stateMap, &m.StateMap)
+	m.UpdatedAt = ISO(updated)
+	return &m, nil
+}
+
+func strOf(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func intOf(v any, def int) int {
+	if f, ok := toFloat(v); ok {
+		return int(f)
+	}
+	return def
+}
+
+func numOf(v any) any {
+	if f, ok := toFloat(v); ok {
+		return f
+	}
+	return nil
+}
+
+func boolOf(v any, def bool) bool {
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return def
+}
+
+func strSlice(v any) []string {
+	switch list := v.(type) {
+	case []string:
+		return list
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return []string{}
+}
+
 func scanIntMapJSON(raw []byte, dst map[int]string) error {
 	tmp := map[string]string{}
 	if err := scanJSONB(raw, &tmp); err != nil {

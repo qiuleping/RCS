@@ -46,7 +46,26 @@ type PublishResult struct {
 	PublishedAt      string         `json:"publishedAt"`
 	AffectedVehicles int            `json:"affectedVehicles"`
 	AffectedTasks    int            `json:"affectedTasks"`
+	Affected         PublishAffected `json:"affected"`
 	Validation       map[string]int `json:"validation"`
+}
+
+type PublishAffected struct {
+	Vehicles []AffectedVehicle `json:"vehicles"`
+	Tasks    []AffectedTask    `json:"tasks"`
+}
+
+type AffectedVehicle struct {
+	VehicleID string `json:"vehicleId"`
+	Code      string `json:"code"`
+	Reason    string `json:"reason"`
+}
+
+type AffectedTask struct {
+	TaskID    string `json:"taskId"`
+	ExtTaskID string `json:"extTaskId"`
+	Action    string `json:"action"`
+	Reason    string `json:"reason"`
 }
 
 func (s *Store) ListMaps(ctx context.Context) ([]MapSummary, error) {
@@ -467,6 +486,43 @@ func (s *Store) Publish(ctx context.Context, mapID, note string, force bool, act
 		var affectedVehicles, affectedTasks int
 		_ = tx.QueryRow(ctx, `SELECT count(*) FROM rcs.vehicle WHERE map_id=$1 AND status IN ('work','transition')`, mapID).Scan(&affectedVehicles)
 		_ = tx.QueryRow(ctx, `SELECT count(*) FROM rcs.task WHERE map_id=$1 AND status IN ('dispatch','load','unload')`, mapID).Scan(&affectedTasks)
+		affected := PublishAffected{Vehicles: []AffectedVehicle{}, Tasks: []AffectedTask{}}
+		vrows, verr := tx.Query(ctx, `SELECT id::text, code FROM rcs.vehicle WHERE map_id=$1 AND status IN ('work','transition') ORDER BY code LIMIT 500`, mapID)
+		if verr == nil {
+			for vrows.Next() {
+				var av AffectedVehicle
+				if vrows.Scan(&av.VehicleID, &av.Code) == nil {
+					av.Reason = "地图已更新，需按新路径重规划"
+					affected.Vehicles = append(affected.Vehicles, av)
+				}
+			}
+			vrows.Close()
+		}
+		trows, terr := tx.Query(ctx, `SELECT t.id::text, t.ext_task_id,
+			COALESCE(array_agg(a.station) FILTER (WHERE a.station IS NOT NULL), '{}')
+			FROM rcs.task t LEFT JOIN rcs.task_action a ON a.task_id=t.id
+			WHERE t.map_id=$1 AND t.status IN ('dispatch','load','unload')
+			GROUP BY t.id, t.ext_task_id ORDER BY t.id LIMIT 500`, mapID)
+		if terr == nil {
+			for trows.Next() {
+				var at AffectedTask
+				var stations []string
+				if trows.Scan(&at.TaskID, &at.ExtTaskID, &stations) != nil {
+					continue
+				}
+				at.Action = "replan"
+				at.Reason = "地图已更新，任务将按新路径重规划"
+				for _, st := range stations {
+					if _, ok := g.Station(st); !ok {
+						at.Action = "fail"
+						at.Reason = "目标站点 " + st + " 在新版本中不存在"
+						break
+					}
+				}
+				affected.Tasks = append(affected.Tasks, at)
+			}
+			trows.Close()
+		}
 		now := time.Now()
 		if err := InsertAudit(ctx, tx, actor, "map.publish", "map", mapID, nil,
 			map[string]any{"versionNo": nextNo, "stationCount": stats.StationCount, "draftVersion": draftVersion}, note, ip, ua); err != nil {
@@ -481,7 +537,7 @@ func (s *Store) Publish(ctx context.Context, mapID, note string, force bool, act
 			return err
 		}
 		result = &PublishResult{VersionNo: nextNo, DraftVersion: draftVersion, PublishedAt: ISO(now), AffectedVehicles: affectedVehicles, AffectedTasks: affectedTasks,
-			Validation: map[string]int{"blocking": len(validation.Blocking), "warnings": len(validation.Warnings)}}
+			Affected: affected, Validation: map[string]int{"blocking": len(validation.Blocking), "warnings": len(validation.Warnings)}}
 		return nil
 	})
 	return result, err

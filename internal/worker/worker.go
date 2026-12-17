@@ -3,9 +3,11 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -21,10 +23,13 @@ type Worker struct {
 	Cfg    config.Config
 	Logger *slog.Logger
 	HTTP   *http.Client
+
+	mu        sync.Mutex
+	firstSeen map[string]time.Time
 }
 
 func New(s *store.Store, r *redis.Client, cfg config.Config, logger *slog.Logger) *Worker {
-	return &Worker{Store: s, RDB: r, Cfg: cfg, Logger: logger, HTTP: &http.Client{Timeout: 5 * time.Second}}
+	return &Worker{Store: s, RDB: r, Cfg: cfg, Logger: logger, HTTP: &http.Client{Timeout: 5 * time.Second}, firstSeen: map[string]time.Time{}}
 }
 
 func (w *Worker) Run(ctx context.Context) error {
@@ -46,6 +51,47 @@ func (w *Worker) runOnce(ctx context.Context) {
 	w.dispatchCallbacks(ctx)
 	w.evaluateAlarms(ctx)
 	_ = w.Store.ExpireSuppressed(ctx)
+	w.sendNotifications(ctx)
+}
+
+// sendNotifications 外发 pending 通知（webhook），失败按 max_retry 重试（NET-004）。
+func (w *Worker) sendNotifications(ctx context.Context) {
+	list, err := w.Store.PendingNotifications(ctx, 20)
+	if err != nil {
+		return
+	}
+	for _, n := range list {
+		body := map[string]any{"alarmId": n.AlarmID, "title": n.Title, "level": n.Level, "detail": n.Detail,
+			"channel": n.Channel, "sentAt": time.Now().Format(time.RFC3339)}
+		raw, _ := json.Marshal(body)
+		timeout := time.Duration(n.TimeoutMs) * time.Millisecond
+		if timeout <= 0 {
+			timeout = 3 * time.Second
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.URL, bytes.NewReader(raw))
+		if err != nil {
+			w.Store.MarkNotification(ctx, n.ID, "failed", err.Error(), n.Attempts+1, n.MaxRetry)
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		var headers map[string]string
+		_ = json.Unmarshal(n.Headers, &headers)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		client := &http.Client{Timeout: timeout}
+		resp, err := client.Do(req)
+		if err != nil {
+			w.Store.MarkNotification(ctx, n.ID, "failed", err.Error(), n.Attempts+1, n.MaxRetry)
+			continue
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			w.Store.MarkNotification(ctx, n.ID, "failed", fmt.Sprintf("http %d", resp.StatusCode), n.Attempts+1, n.MaxRetry)
+			continue
+		}
+		w.Store.MarkNotification(ctx, n.ID, "sent", "", n.Attempts+1, n.MaxRetry)
+	}
 }
 
 func (w *Worker) publishOutbox(ctx context.Context) {

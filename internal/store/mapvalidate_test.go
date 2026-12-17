@@ -49,15 +49,18 @@ func TestValidateGraphBlocking(t *testing.T) {
 		Areas:     []space.Area{{AreaID: "A1", FloorID: 1, Capacity: 0}},
 	}
 	res := ValidateGraph(g)
-	for _, code := range []string{"MAP-001", "MAP-003", "MAP-005", "MAP-006", "MAP-008"} {
+	for _, code := range []string{"MAP-E01", "MAP-E03", "MAP-E05", "MAP-E06", "MAP-E08"} {
 		if !hasCode(res.Blocking, code) {
 			t.Errorf("期望出现阻断 %s，实际: %+v", code, res.Blocking)
 		}
 	}
-	if !hasCode(res.Warnings, "MAP-W01") && !hasCode(res.Warnings, "MAP-W03") {
+	if !hasCode(res.Warnings, "MAP-W04") && !hasCode(res.Warnings, "MAP-W06") {
 		t.Errorf("期望出现警告，实际: %+v", res.Warnings)
 	}
-	if res.Scanned["stations"] != 5 || res.Scanned["edges"] != 1 {
-		t.Errorf("扫描统计不一致: %+v", res.Scanned)
+	if res.Valid {
+		t.Error("存在阻断时 valid 应为 false")
+	}
+	if res.Stats["stations"] != 5 || res.Stats["edges"] != 1 {
+		t.Errorf("扫描统计不一致: %+v", res.Stats)
 	}
 }

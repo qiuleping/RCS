@@ -41,6 +41,7 @@ type APIError struct {
 	Code    string
 	Message string
 	Field   string
+	Detail  any
 }
 
 func (e *APIError) Error() string { return e.Code + ": " + e.Message }
@@ -106,6 +107,9 @@ func Fail(w http.ResponseWriter, r *http.Request, err error) {
 	body := map[string]any{"code": apiErr.Code, "message": apiErr.Message, "traceId": TraceID(r.Context()), "data": nil}
 	if apiErr.Field != "" {
 		body["field"] = apiErr.Field
+	}
+	if apiErr.Detail != nil {
+		body["detail"] = apiErr.Detail
 	}
 	writeJSON(w, apiErr.Status, body)
 }
