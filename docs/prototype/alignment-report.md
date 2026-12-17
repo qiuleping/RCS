@@ -3,13 +3,13 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档编号 | RCS-PROTO-ALIGN-001 |
-| 版本 | v1.0 |
+| 版本 | v1.1（含契约 v1.1 同步记录） |
 | 日期 | 2026-12-17 |
 | 角色 | 产品原型工程师（原型 owner） |
-| 输入基线 | `api-contract.md`（v1.0）、`data-model.md`、`algorithm-contracts.md`（v1.1）、`architecture.md`、`requirements.md`（v1.0，116 条）、`scope-baseline.md` |
+| 输入基线 | `api-contract.md`（v1.1）、`data-model.md`（v1.1）、`algorithm-contracts.md`（v1.1）、`architecture.md`、`requirements.md`（v1.0，116 条）、`scope-baseline.md` |
 | 实现参考（只读） | RCS 分支 `trae/agent-18bc1763360c797a`，commit `c79beac`：`web/`、`internal/api/`、`internal/realtime/`、`docs/implementation-notes.md` |
-| 原型 | `prototype/`（Vue 3.5 + Vite 6），交互说明 `docs/prototype/interaction-spec.md` v1.1 |
-| 结论 | 原型侧差异 **19 项已全部修复**，零遗留；契约侧 13 项、实现侧 9 项分别登记，未改动契约文档与后端代码 |
+| 原型 | `prototype/`（Vue 3.5 + Vite 6），交互说明 `docs/prototype/interaction-spec.md` v1.2 |
+| 结论 | 原型侧差异 19 项 + 契约 v1.1 同步 9 项全部完成，零遗留；契约 C-01～C-13 已关闭；实现侧 9 项 + I-10 待修 |
 | 预览 | http://localhost:5273/（`npm run dev`；`npm run build` 通过） |
 
 ---
@@ -126,15 +126,15 @@
 | --- | --- | --- |
 | 实时监控 `#/monitor` | 584 车/500 车渲染、7 车辆状态、区域 5 态、电梯 7 阶段/门/方向/通信、车辆抽屉指令三态、区域/电梯写接口、加载 `/areas` `/elevators` `/resources` | P-10、P-11、P-12 |
 | 任务中心 `#/tasks` | 8 状态筛选、keyset 分页、`vehicleId` 双匹配、列表 `failReason`、详情四段、取消/调优先级/人工完成守卫、`GET /tasks/export` | P-01–P-05、P-17 |
-| 地图编辑 `#/map-editor` | 编辑态隔离、8 类阻断 MAP-001..008、批量属性、撤销 50 步、`draftVersion` 乐观锁、发布 force 守卫、版本/回滚 | P-13、P-14 |
-| 告警中心 `#/alarms` | 4 级 4 态、严重横幅、对象类型 7 值、确认/关闭/屏蔽/重发、规则比较符、导出 | P-06–P-09、P-15、P-18 |
+| 地图编辑 `#/map-editor` | 编辑态隔离、8 类阻断 MAP-E01..E08 / 警告 W01..W08、批量属性、撤销 50 步、`draftVersion` 乐观锁、发布 force 守卫、版本/回滚 | P-13、P-14 |
+| 告警中心 `#/alarms` | 4 级 4 态、严重横幅、对象类型 7 值、详情三段、确认/关闭/屏蔽/重发/导出、规则比较符 | P-06–P-09、P-15、P-18 |
 
 ### 5.1 interaction-spec 第 8/9/10 章
 
 | 章节 | 核对结果 |
 | --- | --- |
 | §8 状态与枚举 | 13 组枚举与契约第 8 章/数据模型一致；补齐资源类型 7、资源控制动作 4；库位仅对外 2 值 |
-| §9 页面→接口依赖 | 监控补 `/areas`、`/elevators`、`/resources` 调用；任务导出改 `/tasks/export`；告警 suppress/notify 标注契约缺口（C-02） |
+| §9 页面→接口依赖 | 监控补 `/areas`、`/elevators`、`/resources` 调用；任务导出改 `/tasks/export`；告警补 `/suppress`、`/notify`、`/alarms/export` |
 | §10 验收判据自查 | UI-002 判据 3 由车辆/电梯（资源）抽屉覆盖；UI-003 导出/失败原因/置灰原因；UI-006 草稿隔离/发布二次确认；UI-007 实时提示/留痕/导出；UI-011 断线/降级提示 |
 
 ---
@@ -153,8 +153,27 @@
 
 ## 7. 零遗留声明与交接
 
-1. 原型侧已识别差异 19 项全部修复，**无剩余原型侧差异**；`interaction-spec.md` 已升 v1.1 并同步。
-2. 契约侧 13 项（C-01～C-13）均需契约 owner 确认后改 `api-contract.md`/`data-model.md`；原型未擅自改契约。
-3. 实现侧 9 项（I-01～I-09）需全栈/实时/车辆/后端在接入真实 BFF 与 WS 前修复；原型未改后端代码。
+1. 原型侧已识别差异 19 项全部修复；契约 v1.1 同步后新增 9 项代码/文档改动已完成，**无剩余原型侧差异**（`interaction-spec.md` 升 v1.2）。
+2. 契约侧 13 项（C-01～C-13）已由架构师在 api-contract/data-model v1.1 全部裁定并关闭，原型已按新契约同步（见第 8 节）。
+3. 实现侧 9 项（I-01～I-09）仍需全栈/实时/车辆/后端在接入真实 BFF 与 WS 前修复；另新增 I-10（告警 `detail` 字符串 vs 契约对象）；原型未改后端代码。
 4. 本报告为「原型与契约对齐」节点的唯一输出，后续需求变更需同步更新原型与第 2 节差异表，并标注变更点。
 5. 共享路径副本：`/trae/shared/agv2_1f31c6002be7dd8fd51e70ecb7af5583d41e2e2a/handoff/alignment/alignment-report.md`；原型副本同步至 `handoff/prototype/`。
+
+---
+
+## 8. 契约 v1.1 同步记录（2026-12-17）
+
+| 契约裁定 | 原型/文档改动 | 证据 |
+| --- | --- | --- |
+| C-01 分页顶层 `page` + `failReason` | `ok(data, page)` 保持；列表补 `failReason`；spec §5.1 明确信封结构 | `prototype/src/mock/api.js`、`interaction-spec.md` §5.1 |
+| C-02 告警 suppress/notify | 新增 `/alarms/{id}/suppress`（durationSec/reason/confirm）、`/notify`（channelIds/reason→pending）；详情三段 | `mock/api.js` alarm 区块、`AlarmCenterView.vue` |
+| C-03 告警详情 schema | `getAlarm` 返回 `rule/logs[]/notify[]`，通知字段 `channelId/channelName`；日志按 `at` 倒序 | 同上 |
+| C-04 发布 RCS-3005 + affected | 警告未确认改 `RCS-3005`；`affected.vehicles[{vehicleId,code,reason}]`、`affected.tasks[{taskId,extTaskId,action,reason}]` | `mock/api.js` `publishMap/buildAffected`、`MapEditorView.vue` |
+| C-05 电梯 manual action | `{action,floor,reason,confirm}` → `{elevatorId,action,accepted,phase,state,timeoutMs}`；楼层校验 | `mock/api.js`、`MonitorView.vue` |
+| C-06 区域 mapId+confirm | `setAreaState(mapId,areaId,state,reason,confirm)`；原因必填、二次确认 | `mock/api.js`、`MonitorView.vue` |
+| C-09 字典对象 + locked | `DICT` 输出 `{value,label,order}[]`，`locationStatus` 仅 2 值；补 `elevatorCommState` | `mock/maps.js` |
+| C-10/C-12 MAP-E/W + validate schema | 校验码改 `MAP-E01..E08/MAP-W01..W08`；问题结构 `targetType/targetId`；响应 `valid/draftVersion/stats` | `mock/api.js` `validateGraph`、`MapEditorView.vue` |
+| C-13 告警导出 | 新增 `GET /alarms/export`（from/to 必填、≤90 天、≤5 万行、CSV） | `mock/api.js` `exportAlarms`、`AlarmCenterView.vue` |
+| 附录 B.1 错误码 | 增加 `RCS-3005`、`RCS-4002`、`RCS-1001` 分支 | `mock/api.js` |
+
+**新增实现侧待办 I-10**：契约 4.2.7 `detail` 为对象（脱敏 JSON），实现/原型当前以字符串承载并原样展示；接入真实 BFF 时需统一为对象并前端格式化。

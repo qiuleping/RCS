@@ -34,6 +34,7 @@ export const ENUMS = {
   alarmLevel: ['info', 'warn', 'error', 'critical'],
   alarmStatus: ['active', 'acked', 'closed', 'suppressed'],
   elevatorPhase: ['call', 'door_open', 'enter_done', 'door_close', 'arrive', 'door_open_exit', 'exit_done'],
+  elevatorCommState: ['online', 'offline', 'fault'],
   roadClass: ['main', 'branch'],
   stationType: ['normal', 'location', 'charger', 'standby', 'handover', 'elevator_hall', 'elevator_inside', 'buffer', 'safe_park'],
   resourceType: ['robot', 'door', 'charger', 'conveyor', 'elevator', 'location', 'station'],
@@ -48,10 +49,17 @@ export const CN = {
   areaState: { normal: '正常', locking: '封锁中', locked: '已封锁', clearing: '清场中', disabled: '停用' },
   alarmLevel: { info: '提示', warn: '警告', error: '错误', critical: '严重' },
   alarmStatus: { active: '未确认', acked: '已确认', closed: '已关闭', suppressed: '已屏蔽' },
+  elevatorCommState: { online: '在线', offline: '离线', fault: '故障' },
   roadClass: { main: '主干道', branch: '分支线' },
   stationType: { normal: '普通站点', location: '库位站点', charger: '充电位', standby: '待命位', handover: '交接位', elevator_hall: '电梯厅', elevator_inside: '梯内停靠位', buffer: '缓存位', safe_park: '安全停靠' },
   resourceType: { robot: '机器人', door: '自动门', charger: '充电桩', conveyor: '滚筒线', elevator: '电梯', location: '库位', station: '站点' }
 }
+
+// 契约 v1.1 4.2.11：GET /dict/enums 的 data 为对象，键为字典名，值为 {value,label,order}[]
+export const DICT = Object.fromEntries(Object.entries(ENUMS).map(([name, values]) => [
+  name,
+  values.map((value, i) => ({ value, label: CN[name]?.[value] || value, order: i + 1 }))
+]))
 
 /* ---------------- 确定性随机 ---------------- */
 function rng(seed) {

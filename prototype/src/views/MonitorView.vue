@@ -30,9 +30,12 @@ const layers = ref({ areas: true, edges: true, stations: true, locations: true, 
 const busy = ref(false)
 const cmdState = ref(null)
 const areaRev = ref(0)
-const confirm = ref({ open: false, kind: 'warn', title: '', text: '', action: null, confirmText: '确认' })
+const confirm = ref({ open: false, kind: 'warn', title: '', text: '', action: null, confirmText: '确认', form: '' })
 const controlTarget = ref('')
 const reason = ref('')
+const areaReason = ref('')
+const elevatorReason = ref('')
+const elevatorFloor = ref(null)
 let snapshotTimer = null
 let eventTimer = null
 let refreshTimer = null
@@ -183,14 +186,19 @@ async function doControl (command) {
 
 async function setAreaState (area, state) {
   controlTarget.value = ''
+  areaReason.value = ''
   confirm.value = {
-    open: true, kind: 'danger', title: `区域状态变更 · ${area.areaId}`,
+    open: true, kind: 'danger', form: 'area', title: `区域状态变更 · ${area.areaId}`,
     text: `将 ${area.floorId}F ${area.name} 置为「${cn('areaState', state)}」。封锁 ≤3 秒生效，新任务不再进入；变更将记录操作人、原因与时间并写审计（ARE-004 / NFR-018）。`,
     confirmText: '确认变更',
     action: async () => {
+      if (!areaReason.value.trim()) {
+        pushToast({ kind: 'warn', title: '操作原因必填', message: '请填写 1~200 字原因，写入审计与时间线' })
+        return
+      }
       busy.value = true
       try {
-        const res = await api.setAreaState(app.mapId, area.areaId, state, '监控视图操作')
+        const res = await api.setAreaState(app.mapId, area.areaId, state, areaReason.value.trim(), true)
         Object.assign(area, { state: res.data.state, stateChangedBy: OPERATOR, stateChangedAt: nowIso() })
         areaRev.value++
         confirm.value.open = false
@@ -208,17 +216,29 @@ async function setAreaState (area, state) {
 
 function manualElevator (ev, action) {
   controlTarget.value = ''
+  elevatorReason.value = ''
+  elevatorFloor.value = ev.currentFloor
   confirm.value = {
-    open: true, kind: 'warn', title: `人工介入 · ${ev.code}`,
+    open: true, kind: 'warn', form: 'elevator', title: `人工介入 · ${ev.code}`,
     text: `执行「${action === 'call' ? '手动呼梯' : action === 'confirm_floor' ? '确认楼层' : '手动放行'}」，操作二次确认并写审计；介入节点将出现在任务时间线与电梯行程七阶段记录中（FLR-007）。`,
     confirmText: '执行',
     action: async () => {
+      if (!elevatorReason.value.trim()) {
+        pushToast({ kind: 'warn', title: '操作原因必填', message: '请填写 1~200 字原因，写入审计' })
+        return
+      }
       busy.value = true
       try {
-        const res = await api.manualElevator(ev.id, action, app.mapId)
-        Object.assign(ev, res.data)
+        const res = await api.manualElevator(ev.id, action, app.mapId, {
+          floor: action === 'release' ? undefined : Number(elevatorFloor.value),
+          reason: elevatorReason.value.trim(),
+          confirm: true
+        })
+        const list = await api.listElevators(app.mapId)
+        const fresh = list.data.find(x => x.id === ev.id)
+        if (fresh) Object.assign(ev, fresh)
         confirm.value.open = false
-        pushToast({ kind: 'ok', title: '人工介入已下发', message: `${ev.code} · phase=${res.data.phase} · door=${res.data.doorState}`, meta: 'POST /elevators/{id}/manual · source=manual' })
+        pushToast({ kind: 'ok', title: '人工介入已下发', message: `${ev.code} · phase=${res.data.phase} · state=${res.data.state}`, meta: 'POST /elevators/{id}/manual · source=manual' })
       } catch (e) {
         pushToast({ kind: 'err', title: '电梯人工介入失败', message: e.message, meta: e.code })
       } finally { busy.value = false }
@@ -550,6 +570,22 @@ const barPct = computed(() => {
         <label>操作原因（写入审计）</label>
         <input v-model="reason" class="input" placeholder="如：现场人工调度，需临时暂停" />
       </div>
+      <div class="field" v-if="confirm.form === 'area'">
+        <label>操作原因 reason（必填 1~200 字）</label>
+        <input v-model="areaReason" class="input" maxlength="200" placeholder="如：区域地面施工，需临时封锁" />
+      </div>
+      <template v-if="confirm.form === 'elevator'">
+        <div class="field">
+          <label>操作原因 reason（必填 1~200 字）</label>
+          <input v-model="elevatorReason" class="input" maxlength="200" placeholder="如：现场人工引导，需呼梯至 2F" />
+        </div>
+        <div class="field">
+          <label>目标楼层 floor（手动放行可忽略）</label>
+          <select v-model.number="elevatorFloor" class="select">
+            <option v-for="f in (selectedElevator?.servedFloors || [])" :key="f" :value="f">{{ f }}F</option>
+          </select>
+        </div>
+      </template>
     </ConfirmDialog>
   </div>
 </template>

@@ -3,12 +3,12 @@
 | 项目 | 内容 |
 | --- | --- |
 | 文档编号 | RCS-PROTO-001 |
-| 版本 | v1.1（原型与契约对齐复核，见 `docs/prototype/alignment-report.md`） |
+| 版本 | v1.2（契约 v1.1 同步：4.2.7～4.2.11 / 附录 B.1） |
 | 日期 | 2026-12-17 |
-| 上游依据 | 需求文档 RCS-SRS-001（v1.0 锁定 116 条，`handoff/requirements.md`）、范围基线 RCS-SCOPE-001（`handoff/scope-baseline.md`）、系统架构 RCS-ARC-001（`handoff/architecture.md`）、接口契约 RCS-API-001（`handoff/api-contract.md`）、数据模型 RCS-DATA-001（`handoff/data-model.md`）、算法契约 v1.1 |
+| 上游依据 | 需求文档 RCS-SRS-001（v1.0 锁定 116 条，`handoff/requirements.md`）、范围基线 RCS-SCOPE-001（`handoff/scope-baseline.md`）、系统架构 RCS-ARC-001（`handoff/architecture.md`）、接口契约 RCS-API-001 **v1.1**（`handoff/api-contract.md`）、数据模型 RCS-DATA-001 **v1.1**（`handoff/data-model.md`）、算法契约 v1.1 |
 | 技术约束 | 前端 Vue 3 + Vite；原型以 Canvas 2D 渲染 500 车 |
 | 原型位置 | `prototype/`（可运行，见第 1 章） |
-| 对齐复核 | 2026-12-17 完成 5 大范围核查，原型侧差异已全部修正；契约侧/实现侧待办见第 11 章与对齐报告 |
+| 对齐复核 | 2026-12-17 完成契约 v1.1 同步（见附录 A）；契约侧 C-01～C-13 关闭，剩余实现侧 I-01～I-09 |
 | 效力 | 页面字段、状态、交互路径以接口契约第 4/6/8 章为准；原型与契约冲突时以契约为准并回改原型 |
 
 ---
@@ -114,8 +114,8 @@ npm run preview    # http://localhost:5274
 | --- | --- | --- | --- |
 | M1 | 点击车辆 → 右侧抽屉 | 无状态变更；抽屉内每 0.9s 刷新快照 | WS `vehicle.position/status`；`GET /vehicles/{id}` |
 | M2 | 抽屉 → 暂停 → 二次确认（可填原因） | `issued` → `acked` 或 `failed`（1.1s 后回执）；离线车辆按钮禁用 | `POST /vehicles/{id}/control {command, params, confirm:true}` → WS `vehicle.command`（VEH-007） |
-| M3 | 区域卡片 → 封锁 | `normal → locking`（≤3s 生效，清场完成自动 `locked`）；恢复 → `normal`；写审计 | `POST /areas/{id}/state {state, reason, confirm:true}` → `{state, vehiclesInArea, clearingProgress}`；WS `area.state` |
-| M4 | 电梯卡片 → 抽屉 → 手动呼梯/确认楼层/手动放行 | `phase` 前进（call/arrive/door_open_exit）；时间线写 `source=manual`；写审计 | `POST /elevators/{id}/manual {action: call/confirm_floor/release}`（FLR-007） |
+| M3 | 区域卡片 → 封锁 | `normal → locking`（≤3s 生效，清场完成自动 `locked`）；恢复 → `normal`；原因必填并写审计 | `POST /areas/{id}/state {mapId, state, reason, confirm:true}` → `{state, vehiclesInArea, clearingProgress}`；WS `area.state` |
+| M4 | 电梯卡片 → 抽屉 → 手动呼梯/确认楼层/手动放行 | `phase` 前进（call/arrive/door_open_exit）；时间线写 `source=manual`；原因必填并写审计 | `POST /elevators/{id}/manual {action: call/confirm_floor/release, floor, reason, confirm:true}` → `{elevatorId, action, accepted, phase, state, timeoutMs}`（FLR-007） |
 | M5 | 图层复选框 | 仅影响渲染；关闭后不分配渲染资源（判据 2） | 无 |
 | M6 | 顶部连接胶囊 → 模拟断线 | `ws → offline`（停止增量）→ 4.5s 后 `ws` 续传，Toast 显示追平条数 | `degraded`；`resume {lastEventId}`；追不上则 `snapshot`（UI-011 判据 1/2） |
 | M7 | 顶部连接胶囊 → 降级轮询 | `ws → polling`，3s 轮询并显示“降级轮询”标识 | `GET /realtime/snapshot?since={lastEventId}` |
@@ -146,7 +146,7 @@ npm run preview    # http://localhost:5274
 | ver | `version` | 乐观锁版本，用于并发提示 |
 
 **筛选**：`status[]`（8 多选，带即时计数）、`priority[]`、`clientId`、`vehicleId`（车辆 ID 或现场编码，如 `AGV-007`）、`keyword`、`from/to`（必填，默认近 7 天）、`limit`。
-**分页**：keyset（cursor + hasMore），`total` 为约数（`totalExact=false`）；列表底部“加载下一页”。
+**分页**（契约 v1.1 2.2 / C-01）：`data` 为当前页数组，`page` 为**信封顶层字段** `{total, totalExact:false, nextCursor, hasMore}`；列表底部“加载下一页”。列表项必含 `failReason`（已失效任务显示失败原因）。
 **空态/错误态**：无结果展示空态说明；接口错误展示 `code + traceId` Toast。
 
 ### 5.2 详情抽屉（四段）
@@ -201,20 +201,36 @@ npm run preview    # http://localhost:5274
 **批量属性**：选择工具下空白拖拽框选 ≥100 站点，一次提交区域/类型/通行车型，Toast 显示耗时（判据 ≤2s）。
 **边属性**：方向（oneway/bidirectional）、等级、限速、代价权重、按车型可通行（MAP-011）。
 
-### 6.3 静态校验（MAP-006 八类阻断）
+### 6.3 静态校验（MAP-006 / 契约 4.2.10 · MAP-E/W 码表）
+
+**阻断级 MAP-E01～E08**（任一存在禁止发布；响应 `kind=blocking`，含 `targetType/targetId/floorId/message`）：
 
 | 编码 | 阻断类型 | 定位目标 |
 | --- | --- | --- |
-| MAP-001 | 孤立站点（无连接边） | station |
-| MAP-002 | 不可达站点（本层主网 BFS 不可达） | station |
-| MAP-003 | 重复坐标 | station |
-| MAP-004 | 重合边 | edge |
-| MAP-005 | 库位未绑站点 | location |
-| MAP-006 | 电梯厅未绑电梯 | station |
-| MAP-007 | 区域边界交叉 | area |
-| MAP-008 | 单向边不连通 | edge |
+| MAP-E01 | 孤立站点（无连接边） | station |
+| MAP-E02 | 不可达站点（本层主网 BFS 不可达） | station |
+| MAP-E03 | 重复坐标 | station |
+| MAP-E04 | 边重合或重复（同起终点同向） | edge |
+| MAP-E05 | 库位未绑站点 / 一站点多库位 | location / station |
+| MAP-E06 | 电梯厅位或梯内位未绑电梯 | station |
+| MAP-E07 | 区域边界自相交或越界 | area |
+| MAP-E08 | 单向边导致站点不可达 | edge |
 
-警告项（不阻止发布，需勾选确认）：库位站点未编号、长边缺中间站点、区域未设容量。点击问题行 → 切楼层、选中对象、画布聚焦；结果面板显示扫描规模与耗时（判据 ≤10s）。
+**警告级 MAP-W01～W08**（不阻止发布，需逐条勾选 `force=true` 确认；响应 `kind=warning`）：
+
+| 编码 | 警告类型 | 定位目标 |
+| --- | --- | --- |
+| MAP-W01 | 站点间距小于最小值 0.8m | station |
+| MAP-W02 | 分支过长且无错车点 | edge |
+| MAP-W03 | 区域容量小于区内站点数 | area |
+| MAP-W04 | 边缺少限速 | edge |
+| MAP-W05 | 某楼层仅单梯服务 | floor |
+| MAP-W06 | 库位编码不符合规范 | location |
+| MAP-W07 | 主干道断头（端点度为 1） | edge |
+| MAP-W08 | 未使用站点（预留，无任务上下文时不产出） | station |
+
+点击问题行 → 切楼层、选中对象、画布聚焦；结果面板显示 `valid/draftVersion/stats/costMs`（判据 ≤10s）。
+校验响应结构：`{valid, draftVersion, blocking[], warnings[], stats{floors,areas,stations,edges,locations,isolatedStations}}`；单条问题 `{code, kind, targetType, targetId, floorId, message}`。
 
 > 原型提供“修复演示阻断项”按钮，一键移除预置的孤立/重坐标站点并补齐容量，便于完整走通“校验 → 发布 → 回滚”演示；真实系统不提供该入口。
 
@@ -223,9 +239,9 @@ npm run preview    # http://localhost:5274
 | 步骤 | 交互 | 接口 | 结果 |
 | --- | --- | --- | --- |
 | 1 | 点击“发布版本” | — | 未校验则先校验；有阻断则提示并跳“校验”页 |
-| 2 | 发布弹窗（二次确认） | — | 展示当前版本、新版本号、阻断/警告、站点/边统计；填写变更摘要；警告需勾选 `force` |
-| 3 | 确认发布 | `POST /maps/{id}/publish {versionNote, force}` | 成功返回 `versionNo/publishedAt/affectedVehicles/affectedTasks/validation`；失败 `409 RCS-3003` |
-| 4 | 发布结果抽屉 | 同上响应 | 受影响车辆清单（standby/replanned + 说明）、受影响任务（rebind/failed + 原因）；提示 ≤3s 生效与审计 |
+| 2 | 发布弹窗（二次确认） | — | 展示当前版本、新版本号、阻断/警告、站点/边统计；填写变更摘要；警告需逐条勾选 `force` |
+| 3 | 确认发布 | `POST /maps/{id}/publish {versionNote, force}` | 成功返回 `versionNo/publishedAt/affectedVehicles/affectedTasks/validation/affected`；阻断 `409 RCS-3003`；警告未确认 `409 RCS-3005` |
+| 4 | 发布结果抽屉 | 同上响应 | `affected.vehicles[{vehicleId, code, reason}]`、`affected.tasks[{taskId, extTaskId, action: replan/fail, reason}]`；提示 ≤3s 生效与审计 |
 | 5 | 版本页回滚 | `POST /maps/{id}/rollback {versionNo}` | 二次确认；回滚后调度切快照，写审计 |
 
 - 发布生成不可变快照，版本列表展示 `versionNo/publishedBy/publishedAt/changeSummary/validation/snapshotSha256`。
@@ -241,6 +257,7 @@ npm run preview    # http://localhost:5274
 - **统计条**：未确认、严重、已确认、已屏蔽、启用规则数、等级图例。
 - **列表**：等级、告警标题+详情、对象类型/ID、状态、次数、最近发生、处理人；默认按 `lastAt desc`。
 - **筛选**：等级 4 多选、状态 4 多选、对象类型（`vehicle/elevator/door/charger/conveyor/task/ext_client`，取自 data-model `alarm.object_type`）、关键字、时间范围；支持重置。
+- **详情抽屉三段**（契约 4.2.7）：顶部概要（`objectType/objectId/taskId/firstAt/lastAt/count/acked*/closed*/suppressedUntil`）→ `rule`（规则名/指标/比较符/阈值/持续/抑制/等级/渠道）→ `logs[]`（`id/action/operator/at/detail`，生命周期 raise/notify/ack/close/suppress）→ `notify[]`（`id/channelId/channelName/state/attempts/lastError/sentAt`，失败可重发）。
 - **规则面板**：规则名/指标/比较符/阈值/持续时长/抑制窗口/等级/渠道/启停；点击行内编辑，保存立即生效并校验字段（`RCS-7001`）。
 
 ### 7.2 交互路径
@@ -248,16 +265,16 @@ npm run preview    # http://localhost:5274
 | # | 操作 | 状态流转 | 接口/记录 |
 | --- | --- | --- | --- |
 | A1 | 收到 `alarm` 事件 | `— → active`，Toast ≤3s 即时提示，角标 +1 | WS `alarm`；列表自动增量刷新 |
-| A2 | 一键确认 | `active → acked`，写 `ackedBy/ackedAt` | `POST /alarms/{id}/ack`；`alarm_event(action=ack)` |
-| A3 | 关闭 | `active/acked → closed`，必填原因，写 `closedBy/closedAt/closeReason` | `POST /alarms/{id}/close`；审计（终态） |
-| A4 | 屏蔽 | `→ suppressed`，窗口内不产生新告警但仍记录原始事件 | `POST /alarms/{id}/suppress {seconds}` |
-| A5 | 通知失败重发 | `failed → sent`，attempts+1 | `POST /alarms/{id}/notify`（NET-004） |
+| A2 | 一键确认 | `active → acked`，写 `ackedBy/ackedAt`；重复确认幂等 | `POST /alarms/{id}/ack {reason?}`；`alarm_event(action=ack)` |
+| A3 | 关闭 | `active/acked/suppressed → closed`，`reason` 必填 1~200 字，写 `closedBy/closedAt/closeReason` | `POST /alarms/{id}/close {reason}`；审计（终态） |
+| A4 | 屏蔽 | `active/acked → suppressed`，窗口内不产生新告警但仍记录原始事件；写 `suppressedUntil` | `POST /alarms/{id}/suppress {durationSec?, reason, confirm:true}`，缺省取 `rule.suppressSec`，范围 60~86400s |
+| A5 | 通知失败重发 | `failed → pending → sent`，attempts+1；响应 202 | `POST /alarms/{id}/notify {channelIds[], reason}` → `{notifyIds[], state:'pending'}`（NET-004） |
 | A6 | 跳转设备 | 进入监控并定位对象 | 路由 + `mapId/objectId` |
-| A7 | 导出历史 | 当前筛选结果 CSV | `GET /alarms` 结果导出（UI-007 判据 3） |
+| A7 | 导出历史 | 当前筛选结果 CSV（脱敏，≤90 天/≤5 万行） | `GET /alarms/export?from&to&level&status&objectType&keyword`（UI-007 判据 3；`from/to` 必填） |
 
 **升级**：规则 `escalateSec` 到达后通知更高层级接收人，`alarm_event(action=escalate)`（NET-005）。
 **抑制到期**：自动失效，期间原始事件保留。
-**契约缺口**：A4/A5 使用的 `POST /alarms/{id}/suppress`、`POST /alarms/{id}/notify` 未列入 api-contract 4.1（实现侧已提供）；原型按需求 UI-007/NET-005 保留，已在 alignment-report 契约侧待办登记，不擅自改契约。
+**判定顺序**：仅 `active` 可确认；`closed` 为终态不可再操作；屏蔽/关闭/重发均二次确认并写审计。错误码：参数非法 `RCS-1001`、状态不允许 `RCS-3002`、无可用渠道 `RCS-4001`、导出范围/行数超限 `RCS-4002`。
 
 ---
 
@@ -273,10 +290,12 @@ npm run preview    # http://localhost:5274
 | 告警等级 | info, warn, error, critical | 4 |
 | 告警状态 | active, acked, closed, suppressed | 4 |
 | 电梯阶段 | call, door_open, enter_done, door_close, arrive, door_open_exit, exit_done | 7 |
-| 库位状态 | free, occupied（内部 locked 不对外） | 2 |
+| 电梯通信状态 | online, offline, fault | 3 |
+| 库位状态 | free, occupied（内部 locked 不对外，字典不返回） | 2 |
 | 资源类型 | robot, door, charger, conveyor, elevator, location, station | 7 |
 | 资源控制动作 | free, occupied, lock, release | 4 |
 
+**字典结构（契约 4.2.11）**：`GET /dict/enums` 的 `data` 为对象，键为字典名，值为 `{value,label,order}[]`；原型 `mock/maps.js` 由 `DICT` 派生 `ENUMS/CN`，页面仍只消费 `value`。
 **展示规则**：界面只输出协议值，中文仅作 label；不出现内部枚举直出（EXT-010）。时间统一 ISO 8601 `+08:00`，列表展示 `MM-DD HH:mm:ss`，详情展示毫秒。
 
 ---
@@ -289,9 +308,9 @@ npm run preview    # http://localhost:5274
 | 实时监控 | `GET /vehicles`、`GET /vehicles/{id}`、`GET /elevators`、`GET /areas`、`GET /resources`、`GET /realtime/snapshot` | `POST /vehicles/{id}/control`、`POST /areas/{id}/state`、`POST /elevators/{id}/manual` |
 | 任务中心 | `GET /tasks`、`GET /tasks/{id}`、`GET /tasks/export` | `POST /tasks/{id}/cancel`、`POST /tasks/{id}/priority`、`POST /tasks/{id}/manual-finish` |
 | 地图编辑 | `GET /maps/{id}/graph`、`GET /maps/{id}/versions`、`POST /maps/{id}/validate` | `PUT /maps/{id}/graph`、`POST /maps/{id}/publish`、`POST /maps/{id}/rollback` |
-| 告警中心 | `GET /alarms`、`GET /alarms/{id}`、`GET /alarm-rules` | `POST /alarms/{id}/ack`、`/close`、`/notify`、`PATCH /alarm-rules/{id}` |
+| 告警中心 | `GET /alarms`、`GET /alarms/{id}`、`GET /alarms/export`、`GET /alarm-rules` | `POST /alarms/{id}/ack`、`/close`、`/suppress`、`/notify`、`PATCH /alarm-rules/{id}` |
 
-错误处理：BFF 字符串码统一映射为 Toast/字段提示（`RCS-1001/1002/2001/2002/2003/3001/3002/3003/4001/5001/6001/7001/9001/9002`）；危险操作失败必须保留原状态。
+错误处理：BFF 字符串码统一映射为 Toast/字段提示（`RCS-1001` 参数、`RCS-1002` 版本冲突、`2001/2002/2003`、`3001/3002/3003` 地图阻断、`3005` 地图警告未确认、`4001` 业务拒绝、`4002` 导出超限、`5001/6001/7001/9001/9002`）；危险操作失败必须保留原状态。
 
 ---
 
@@ -316,21 +335,22 @@ npm run preview    # http://localhost:5274
 
 ## 11. 与契约的对齐及已知偏差
 
-> 完整差异表（页面元素 → 契约字段/枚举 → 现状 → 处置 → 责任方）见 [alignment-report.md](alignment-report.md)。本节只保留结论级摘要。
+> 完整差异表见 [alignment-report.md](alignment-report.md)。契约侧 C-01～C-13 已在 api-contract/data-model v1.1 裁定；本节记录同步结论与剩余实现侧偏差。
 
-| 项 | 契约 | 原型（v1.1 复核后） | 处置/责任方 |
+| 项 | 契约 v1.1 | 原型（v1.2 同步后） | 状态/责任方 |
 | --- | --- | --- | --- |
-| 响应信封 | `{code, message, traceId, data, page}` | 一致；分页接口 `page` 位于信封顶层 | 契约 4.2.1 把 `page` 嵌在 `data` 示例内，与 2.2 冲突，契约侧待统一 |
-| 任务分页/导出 | keyset、`total` 约数、`GET /tasks/export` | 一致；导出改走 `exportTasks`（服务端 CSV） | 原型已修正 |
-| 任务列表字段 | 4.2.1 示例缺 `failReason` | 已补 `failReason` 并展示失败原因 | 契约侧待补示例字段 |
-| 实时通道 | `type=subscribe{topics,mapId,floorIds,lastEventId}`、`event{topic,data}`、resume/batch/degraded | 原型模拟 `ws/polling/offline` 三态与事件流；订阅帧/事件封包为简化模拟 | 实现侧与契约不一致（见报告 I-01/I-02）；原型模拟器不接真实 WS |
-| 车辆控制 | `command ∈ pause/resume/cancel_task/to_standby/to_charge/manual/auto`、响应含 `timeoutMs` | 一致（7 指令、issued→acked/failed、timeoutMs=5000） | 实现侧指令集与响应不一致（I-03） |
-| 地图发布 | 阻断 `409 RCS-3003`；警告需 force | 一致；发布结果含 `affected` 明细扩展 | 契约侧待定义 warnings 未确认错误码与 affected 明细结构 |
-| 区域封锁 | 5 状态、`state/reason/confirm`、响应含 `vehiclesInArea/clearingProgress` | 一致；`locking` 3s 后自动 `locked` | 实现侧要求 body 带 `mapId`（I-06） |
-| 电梯人工介入 | “手动呼梯/放行/确认楼层”，body 未定义 | 原型用 `{action: call/confirm_floor/release}` | 契约侧待补 body；实现侧用字段 patch（I-07） |
-| 告警对象类型 | data-model `vehicle/elevator/door/charger/conveyor/task/ext_client` | 一致（已移除 resource/map） | 原型已修正 |
-| 告警屏蔽/重发 | 状态含 `suppressed`、NET-005 要求屏蔽 | 原型保留 suppress/notify | 契约侧待补两个路由（C-02） |
-| 枚举字典 | 10 类，含资源类型 7/资源控制动作 4；库位 locked 不对外 | `ENUMS` 已补齐 resourceType/resourceAction | 实现侧字典外泄 `locked`（I-05） |
+| 响应信封/分页 | `page` 位于信封顶层，`data` 为页数组；列表项含 `failReason`（2.2） | 一致；`ok(data, page)` 同构 | C-01 关闭 |
+| 任务筛选/导出 | `vehicleId` 双匹配、`GET /tasks/export` | 一致 | 已关闭 |
+| 告警详情 | 顶层 + `rule/logs/notify` 三段（4.2.7） | 抽屉三段渲染，`getAlarm` 返回同构 | C-03 关闭 |
+| 告警抑制/重发/导出 | `POST /suppress {durationSec,reason,confirm}`、`POST /notify {channelIds,reason}`、`GET /alarms/export`（4.2.8） | 一致；补原因校验、202 pending、90 天/5 万行限制 | C-02/C-13 关闭 |
+| 地图发布 | 阻断 `409 RCS-3003`、警告 `409 RCS-3005`、`affected.vehicles/tasks` 明细（4.2.3） | 一致；结果抽屉按 `vehicleId/code/reason`、`taskId/extTaskId/action/reason` 展示 | C-04 关闭 |
+| 区域状态 | body 含 `mapId`、`state/reason/confirm`（4.2.4） | 一致；原因必填、二次确认、清场进度 | C-06 关闭 |
+| 电梯人工介入 | `{action, floor, reason, confirm}` → `{elevatorId,action,accepted,phase,state,timeoutMs}`（4.2.9） | 一致；目标楼层限 `servedFloors` | C-05 关闭 |
+| 字典 | `data` 为 `{value,label,order}[]` 对象；库位不含 `locked`（4.2.11/8.2） | `DICT` 派生 `ENUMS/CN`；`locationStatus` 仅 2 值 | C-09 关闭 |
+| 地图校验 | MAP-E01～E08 / MAP-W01～W08、`{valid,draftVersion,blocking,warnings,stats}`（4.2.10） | 码表、问题结构与校验面板一致 | C-10/C-12 关闭 |
+| 实时通道 | subscribe/event/topic、resume/batch/degraded（第 6 章） | 原型为模拟器，三态与 UI 行为一致 | 实现侧 I-01/I-02/I-08 待修 |
+| 车辆控制 | 7 指令、`params/confirm/timeoutMs`（4.2.5） | 一致 | 实现侧 I-03 待修 |
+| 错误码 | `RCS-1001/1002/3005/4002` 等（第 7 章） | 页面按码分支，危险操作保留原状态 | 实现侧 I-04 待修 |
 | 500 车/10 万任务 | NFR 指标 | 仅渲染与分页路径验证 | 性能以压测报告为准 |
 | 未覆盖页面 | 车辆/资源/设置/审计/联调 | 导航禁用；监控以车辆/电梯（资源）抽屉覆盖 UI-002 判据 3 | 归后续迭代 |
 
@@ -342,3 +362,22 @@ npm run preview    # http://localhost:5274
 | --- | --- | --- | --- |
 | v1.0 | 2026-12-17 | 产品原型工程师 | 首版：4 个核心页面原型与交互说明，字段/状态/接口对齐 api-contract v1.0；覆盖编辑态隔离、校验发布回滚、实时通道降级、危险操作留痕 |
 | v1.1 | 2026-12-17 | 产品原型工程师 | 原型与契约对齐复核：修正任务 failReason/vehicleId/导出端点、告警对象类型与规则比较符、区域/电梯写接口、地图草稿版本乐观锁、资源枚举；新增对齐报告与契约/实现待办 |
+| v1.2 | 2026-12-17 | 产品原型工程师 | 契约 v1.1 同步：告警 suppress/notify/export 与详情三段、发布 RCS-3005/affected 明细、区域 mapId+confirm、电梯 manual action、字典对象结构与 locked 边界、MAP-E/W 码表、分页顶层 page；原型代码同步并复制共享目录 |
+
+---
+
+## 附录 A：契约 v1.1 同步核对（4.2.7～4.2.11 / 附录 B.1）
+
+| B.1 # | 契约条款 | 本次同步内容 | interaction-spec 落点 | 原型代码 |
+| --- | --- | --- | --- | --- |
+| 1 | 2.2 分页与 `failReason` | `data` 页数组 + 顶层 `page`；列表项 `failReason` | §5.1 分页段 | `mock/api.js` listTasks/exportTasks |
+| 2 | 4.2.7 告警详情三段 | 顶层概要 + `rule` + `logs[]` + `notify[]`；通知字段 `channelId/channelName` | §7.1 详情抽屉 | `api.getAlarm`；`AlarmCenterView` 详情模板 |
+| 3 | 4.2.8 抑制/重发/导出 | `durationSec/reason/confirm`；`channelIds[]/reason`→202 pending；`GET /alarms/export` 90 天/5 万行 | §7.2 A4/A5/A7 | `api.suppressAlarm/retryNotify/exportAlarms` |
+| 4 | 4.2.3 发布错误与 affected | 警告未确认 `409 RCS-3005`；`affected.vehicles[{vehicleId,code,reason}]`、`affected.tasks[{taskId,extTaskId,action,reason}]` | §6.4 步骤 3/4 | `api.publishMap`；发布结果抽屉 |
+| 5 | 4.2.4 区域状态 | body 增 `mapId`，`reason` 必填 1~200，`confirm:true` | §4.3 M3 | `api.setAreaState`；监控确认弹窗 |
+| 6 | 4.2.9 电梯人工介入 | `action/floor/reason/confirm` → `elevatorId/action/accepted/phase/state/timeoutMs` | §4.3 M4 | `api.manualElevator`；电梯抽屉 |
+| 7 | 4.2.11 字典对象 | `data` 为 `{value,label,order}[]`；库位 `locked` 不出库；补电梯通信状态 3 值 | §8 字典结构 | `mock/maps.js` `DICT` |
+| 8 | 4.2.10 校验码表 | `MAP-E01..E08` / `MAP-W01..W08`；`{valid,draftVersion,blocking,warnings,stats}` | §6.3 | `validateGraph`；校验面板 |
+| 9 | 附录 B.1 错误码 | `RCS-3005` 警告未确认、`RCS-4002` 导出超限、`RCS-1001` 参数 | §9 错误处理 | mock `fail()` 分支 |
+
+**同步结论**：9 项全部落地；契约侧 C-01～C-13 关闭；剩余仅实现侧 I-01～I-09（见 alignment-report 第 2.3 节），原型侧零遗留。

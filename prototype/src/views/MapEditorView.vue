@@ -311,7 +311,7 @@ async function runValidate () {
   try {
     const res = await api.validateMap(app.mapId, draft.value)
     validation.value = res.data
-    pushToast({ kind: blockingCount.value ? 'err' : 'ok', title: '静态校验完成', message: `阻断 ${res.data.blocking.length} · 警告 ${res.data.warnings.length} · 耗时 ${res.data.costMs}ms（判据 ≤10s）`, meta: `scanned ${res.data.scanned.stations} 站点 / ${res.data.scanned.edges} 边` })
+    pushToast({ kind: blockingCount.value ? 'err' : 'ok', title: '静态校验完成', message: `阻断 ${res.data.blocking.length} · 警告 ${res.data.warnings.length} · 耗时 ${res.data.costMs}ms（判据 ≤10s）`, meta: `stats ${res.data.stats.stations} 站点 / ${res.data.stats.edges} 边 · valid=${res.data.valid}` })
   } finally { validating.value = false }
 }
 function autoFix () {
@@ -336,7 +336,8 @@ function autoFix () {
   pushToast({ kind: 'ok', title: '已修复演示阻断项', message: `移除 ${drop.size} 个孤立/重坐标站点，补齐区域容量；请重新校验`, meta: '可撤销（Ctrl+Z / 撤销按钮）' })
   runValidate()
 }
-function locate (issue) {  const target = issue.target
+function locate (issue) {
+  const target = { type: issue.targetType, id: issue.targetId }
   if (issue.floorId) app.floorId = issue.floorId
   selected.value = { type: target.type, id: target.id }
   tab.value = 'props'
@@ -685,12 +686,12 @@ const issues = computed(() => validation.value ? [...validation.value.blocking.m
               <div v-if="!validation" class="empty"><b>尚未校验</b>发布前必须通过静态校验（MAP-006 八类阻断）</div>
               <template v-else>
                 <div class="mono-xs" style="margin:6px 0">
-                  扫描 {{ validation.scanned.stations }} 站点 / {{ validation.scanned.edges }} 边 · 耗时 {{ validation.costMs }}ms · {{ validation.checkedAt }}
+                  扫描 {{ validation.stats.stations }} 站点 / {{ validation.stats.edges }} 边 · 耗时 {{ validation.costMs }}ms · {{ validation.checkedAt }}
                 </div>
-                <div v-for="i in issues" :key="i.code + i.target.id" class="issue" :class="i.level" @click="locate(i)">
+                <div v-for="i in issues" :key="i.code + i.targetId" class="issue" :class="i.level" @click="locate(i)">
                   <span class="code mono">{{ i.code }}</span>
                   <div class="grow">
-                    <div class="fs12">{{ i.kind }}</div>
+                    <div class="fs12">{{ i.targetType }} · {{ i.targetId }}</div>
                     <div class="mono-xs">{{ i.message }}</div>
                   </div>
                   <Glyph name="target" :size="13" />
@@ -796,20 +797,19 @@ const issues = computed(() => validation.value ? [...validation.value.blocking.m
       <div class="sec-title">受影响车辆</div>
       <div class="tbl-wrap" style="max-height:250px">
         <table class="tbl">
-          <thead><tr><th>车辆</th><th>楼层</th><th>处理结果</th><th>说明</th></tr></thead>
+          <thead><tr><th>车辆</th><th>vehicleId</th><th>说明</th></tr></thead>
           <tbody>
-            <tr v-for="v in publishResult.affected.vehicles" :key="v.code" style="cursor:default">
+            <tr v-for="v in publishResult.affected.vehicles" :key="v.vehicleId" style="cursor:default">
               <td class="mono strong">{{ v.code }}</td>
-              <td class="mono">{{ v.floorId }}F · {{ v.areaId }}</td>
-              <td><span class="chip" :class="v.result === 'replanned' ? 'green' : 'amber'">{{ v.result }}</span></td>
-              <td class="fs11">{{ v.detail }}</td>
+              <td class="mono">{{ v.vehicleId }}</td>
+              <td class="fs11">{{ v.reason }}</td>
             </tr>
           </tbody>
         </table>
       </div>
       <div class="sec-title">受影响任务</div>
-      <div v-for="t in publishResult.affected.tasks" :key="t.id" class="issue" style="cursor:default">
-        <span class="code mono">{{ t.result === 'failed' ? 'FAILED' : 'REBIND' }}</span>
+      <div v-for="t in publishResult.affected.tasks" :key="t.taskId" class="issue" style="cursor:default">
+        <span class="code mono">{{ t.action === 'fail' ? 'FAIL' : 'REPLAN' }}</span>
         <div class="grow">
           <div class="mono" style="font-size:11px">{{ t.extTaskId }}</div>
           <div class="mono-xs">{{ t.reason }}</div>

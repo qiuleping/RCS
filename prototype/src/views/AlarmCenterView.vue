@@ -8,7 +8,7 @@ import Glyph from '../components/Glyph.vue'
 import { api } from '../mock/api'
 import { dataset } from '../mock/data'
 import { ENUMS, CN } from '../mock/maps'
-import { app, currentMap, fmt, fmtMs, ago, pushToast, cn, csvDownload, dayStart } from '../store'
+import { app, currentMap, fmt, fmtMs, ago, pushToast, cn, dayStart } from '../store'
 import { rt } from '../mock/realtime'
 
 const router = useRouter()
@@ -86,10 +86,16 @@ function toggle (group, value) {
 function resetFilters () {
   filters.value = { level: [], status: [], objectType: '', keyword: '', from: dayStart(13).slice(0, 16), to: dayStart(-1).slice(0, 16) }
 }
-function openDetail (a) {
+async function openDetail (a) {
   detail.value = a
   reason.value = ''
   suppressMin.value = 30
+  try {
+    const res = await api.getAlarm(a.id)
+    detail.value = res.data
+  } catch (e) {
+    pushToast({ kind: 'err', title: '告警详情加载失败', message: e.message, meta: e.code })
+  }
 }
 async function refreshDetail () {
   if (!detail.value) return
@@ -136,17 +142,21 @@ function askClose (a) {
   }
 }
 function askSuppress (a) {
+  reason.value = ''
   dialog.value = {
     open: true, kind: 'warn', title: '屏蔽告警', confirmText: '屏蔽',
-    text: `屏蔽窗口内不产生新告警，但仍记录原始事件；到期自动失效（NET-005 判据 2）。`,
-    needReason: false,
+    text: `屏蔽窗口内不产生新告警，但仍记录原始事件；到期自动失效（NET-005 判据 2）。屏蔽需填写原因并二次确认。`,
+    needReason: true,
     action: async () => {
+      if (!reason.value.trim()) { pushToast({ kind: 'warn', title: '请填写屏蔽原因' }); return }
       busy.value = true
       try {
-        await api.suppressAlarm(a.id, suppressMin.value * 60)
+        const res = await api.suppressAlarm(a.id, suppressMin.value * 60, reason.value, true)
         await refreshDetail()
         dialog.value.open = false
-        pushToast({ kind: 'ok', title: '告警已屏蔽', message: `${suppressMin.value} 分钟内同类事件不再告警`, meta: 'rule.suppress_sec 生效' })
+        pushToast({ kind: 'ok', title: '告警已屏蔽', message: `至 ${fmt(res.data.suppressedUntil)} · ${suppressMin.value} 分钟内同类事件不再告警`, meta: 'POST /alarms/{id}/suppress' })
+      } catch (e) {
+        pushToast({ kind: 'err', title: '操作失败', message: e.message, meta: e.code })
       } finally { busy.value = false }
     }
   }
@@ -157,18 +167,32 @@ function jumpDevice (a) {
 }
 async function retryNotify (a, ch) {
   try {
-    await api.retryNotify(a.id, ch)
+    const res = await api.retryNotify(a.id, [ch], '人工重发通知')
+    await new Promise(r => setTimeout(r, 700))
     await refreshDetail()
-    pushToast({ kind: 'ok', title: '通知已重发成功', message: `${ch} · attempts+1`, meta: 'POST /alarms/{id}/notify' })
+    pushToast({ kind: 'ok', title: '通知已重新入队', message: `${ch} · notifyIds=${(res.data.notifyIds || []).join(',')} · state=${res.data.state}`, meta: 'POST /alarms/{id}/notify' })
   } catch (e) {
-    pushToast({ kind: 'err', title: '重发失败', message: e.message })
+    pushToast({ kind: 'err', title: '重发失败', message: e.message, meta: e.code })
   }
 }
-function exportCsv () {
-  const header = ['告警ID', '等级', '标题', '对象类型', '对象ID', '关联任务', '状态', '次数', '首次发生', '最近发生', '确认人', '关闭人', '关闭原因']
-  const data = rows.value.map(a => [a.id, a.level, a.title, a.objectType, a.objectId, a.taskId || '', a.status, a.count, a.firstAt, a.lastAt, a.ackedBy || '', a.closedBy || '', a.closeReason || ''])
-  const n = csvDownload(`alarms_${app.mapId}_${Date.now()}.csv`, [header, ...data])
-  pushToast({ kind: 'ok', title: '历史告警已导出', message: `${n} 行 · 含时间与处理人（UI-007 判据 3）` })
+async function exportCsv () {
+  try {
+    const res = await api.exportAlarms({
+      mapId: app.mapId, level: filters.value.level, status: filters.value.status,
+      objectType: filters.value.objectType || undefined, keyword: filters.value.keyword || undefined,
+      from: filters.value.from, to: filters.value.to
+    })
+    const blob = new Blob(['\uFEFF' + res.data.csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = res.data.filename
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    pushToast({ kind: 'ok', title: '历史告警已导出', message: `${res.data.rows} 行 · 含时间与处理人（UI-007 判据 3）`, meta: 'GET /alarms/export' })
+  } catch (e) {
+    pushToast({ kind: 'err', title: '导出失败', message: e.message, meta: e.code })
+  }
 }
 function editRule (r) {
   ruleEdit.value = JSON.parse(JSON.stringify(r))
@@ -357,25 +381,34 @@ const objectTypes = ['vehicle', 'elevator', 'door', 'charger', 'conveyor', 'task
         <div><div class="k">首次发生</div><div class="v mono">{{ fmtMs(detail.firstAt) }}</div></div>
         <div><div class="k">最近发生</div><div class="v mono">{{ fmtMs(detail.lastAt) }}</div></div>
         <div><div class="k">发生次数</div><div class="v mono">{{ detail.count }}</div></div>
-        <div><div class="k">规则</div><div class="v mono">{{ detail.ruleId || '—' }}</div></div>
         <div><div class="k">确认人</div><div class="v mono">{{ detail.ackedBy || '—' }} {{ detail.ackedAt ? '· ' + fmt(detail.ackedAt) : '' }}</div></div>
         <div><div class="k">关闭人</div><div class="v mono">{{ detail.closedBy || '—' }} {{ detail.closedAt ? '· ' + fmt(detail.closedAt) : '' }}</div></div>
+        <div v-if="detail.suppressedUntil"><div class="k">屏蔽至</div><div class="v mono">{{ fmt(detail.suppressedUntil) }}</div></div>
         <div v-if="detail.closeReason" class="full"><div class="k">关闭原因</div><div class="v">{{ detail.closeReason }}</div></div>
       </div>
 
-      <div class="sec-title">通知记录 <span class="right mono-xs">NET-004 · 失败可手动重发</span></div>
-      <div v-for="n in detail.notify" :key="n.channel" class="notify-row">
-        <span class="chip mono">{{ n.channel }}</span>
+      <div class="sec-title">规则 RULE <span class="right mono-xs">alarm_rule · {{ detail.ruleId || '—' }}</span></div>
+      <div v-if="detail.rule" class="kv">
+        <div class="full"><div class="k">规则</div><div class="v">{{ detail.rule.name }}（{{ detail.rule.code }}）</div></div>
+        <div><div class="k">指标 / 比较符</div><div class="v mono">{{ detail.rule.metric }} {{ detail.rule.operator }} {{ detail.rule.threshold }}</div></div>
+        <div><div class="k">持续 / 抑制</div><div class="v mono">{{ detail.rule.durationSec }}s / {{ detail.rule.suppressSec }}s</div></div>
+        <div><div class="k">等级 / 渠道</div><div class="v mono">{{ detail.rule.level }} · {{ (detail.rule.channels || []).join(',') }}</div></div>
+      </div>
+      <div v-else class="fs12 dim">规则已删除或未关联</div>
+
+      <div class="sec-title">通知记录 NOTIFY <span class="right mono-xs">NET-004 · 失败可手动重发</span></div>
+      <div v-for="n in detail.notify" :key="n.id" class="notify-row">
+        <span class="chip mono">{{ n.channelName || n.channelId }}</span>
         <StatusPill :value="n.state" group="alarmStatus" :label="{ pending: '待发送', sent: '已发送', failed: '失败' }[n.state]" :dot="false" />
         <span class="mono-xs">attempts={{ n.attempts }}</span>
         <span v-if="n.lastError" class="mono-xs" style="color:#f0a49a">{{ n.lastError }}</span>
-        <button class="btn sm right" @click="retryNotify(detail, n.channel)">重发</button>
+        <button class="btn sm right" @click="retryNotify(detail, n.channelId)">重发</button>
       </div>
 
-      <div class="sec-title">生命周期 <span class="right mono-xs">raise / notify / ack / close / suppress</span></div>
+      <div class="sec-title">生命周期 LOGS <span class="right mono-xs">raise / notify / ack / close / suppress</span></div>
       <div class="timeline">
-        <div v-for="(ev, i) in detail.logs" :key="i" class="tl-item" :class="{ 'is-current': i === detail.logs.length - 1 }">
-          <span class="seq mono">{{ String(i + 1).padStart(2, '0') }}</span>
+        <div v-for="(ev, i) in detail.logs" :key="ev.id" class="tl-item" :class="{ 'is-current': i === 0 }">
+          <span class="seq mono">{{ String(detail.logs.length - i).padStart(2, '0') }}</span>
           <span class="rail-dot"><i /></span>
           <div class="tl-body">
             <div class="line">
