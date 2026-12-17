@@ -343,3 +343,27 @@ func itoa(v int) string {
 	}
 	return string(buf[i:])
 }
+
+// TestZeroValuePluginArbitrate 零值 Plugin{} 首次调用须惰性初始化工作区，不得 panic。
+func TestZeroValuePluginArbitrate(t *testing.T) {
+	var p Plugin
+	in := baseInput(
+		req("v-1", algo.PriorityNormal, 100, []algo.LockRef{lock(algo.LockTypeStation, "S-1", algo.LockModeExclusive)}, nil),
+		req("v-2", algo.PriorityNormal, 100, []algo.LockRef{lock(algo.LockTypeStation, "S-1", algo.LockModeExclusive)}, nil),
+	)
+	out, err := p.Arbitrate(context.Background(), in)
+	if err != nil {
+		t.Fatalf("零值插件调用失败: %v", err)
+	}
+	if len(out.Grants) != 1 || len(out.Denials) != 1 {
+		t.Fatalf("零值插件应正常仲裁: grants=%d denials=%d", len(out.Grants), len(out.Denials))
+	}
+	// 第二次调用复用同一工作区，仍须正常。
+	if _, err := p.Arbitrate(context.Background(), in); err != nil {
+		t.Fatalf("零值插件重复调用失败: %v", err)
+	}
+	// New() 与零值等价，均可用。
+	if _, err := New().Arbitrate(context.Background(), in); err != nil {
+		t.Fatalf("New() 插件调用失败: %v", err)
+	}
+}

@@ -4,7 +4,7 @@
 | --- | --- |
 | 日期 | 2026-12-17 |
 | 环境 | Linux amd64，Go 1.25.1，AMD EPYC 9Y24（单线程基准） |
-| 契约 | RCS-ALG-CT-001 **v1.3**（第 10 章裁定表、第 11 章变更记录） |
+| 契约 | RCS-ALG-CT-001 **v1.4**（实现基线 v1.3；v1.4 为 G-31/G-32 登记与固化） |
 | 源码 | `internal/algo`（契约 + 校验 + 宿主 + fallback）、`internal/algo/plugins/{dispatch,plan,traffic,charge}` |
 | 文档 | `docs/algo/README.md` 及四篇算法分层说明 |
 | 结论 | `go vet ./...` 0 问题；`go test ./...` 全部通过；管制 P99 已回到 3ms 目标内；测试报告 ALG-001～ALG-013 全部处理 |
@@ -200,7 +200,10 @@ go test ./internal/algo/plugins/traffic/defaultpolicy/ -run '^$' -bench Benchmar
 - 契约 v1.2 已裁定 G-29/G-30；实现侧未修改契约。同站原因码已按 v1.2 采用 `same_station`。
 - ALG-012 按 v1.3 双层口径关闭：累计 5.93/3.28/1.06MB（预算 12/8/4MiB）；单对象由分块扩容保证
   ≤448KiB，`TestSingleAllocationBound` 固化上界，`-memprofile` 无 >1MiB 站点。
-- 管制插件使用 2 槽环形工作区复用输出缓冲：宿主须在返回后立即应用输出（契约 1 的 ⑦ 顺序），
-  跨周期持有输出需复制；并发调用由槽位互斥保护（最多 2 路并行，超出排队）。
+- 管制插件使用 2 槽环形工作区复用输出缓冲（R1 登记为遗留，待契约登记输出生命周期）：
+  槽位互斥只保护调用期间，返回后读取输出不受保护，第 3 次调用会改写第 1 次输出；
+  宿主须在返回后立即应用输出（契约 1 的 ⑦ 顺序），跨周期/跨调用持有必须复制。
+- R2 已修：`defaultpolicy.Plugin{}` 零值调用不再 panic，工作区首次调用惰性初始化（`sync.Once`），
+  零值用例 `TestZeroValuePluginArbitrate` 覆盖零值与 `New()` 两种构造。
 - 充电插件为单车接口（契约 6.2），50ms 批量窗口由宿主 `charge` 模块逐车循环实现。
 - `-race` 因环境无 cgo 未能执行；插件无包级可变状态，测试均为非并发调用。

@@ -42,13 +42,24 @@ const (
 	msgRollback      = "等待超过回退阈值，回退到安全位并释放占用"
 )
 
-// Plugin 默认交通管制插件。
+// Plugin 默认交通管制插件。零值可用：工作区在首次调用时惰性初始化。
 type Plugin struct {
+	once  sync.Once
 	arena *arena
 }
 
 // New 创建插件实例。
-func New() *Plugin { return &Plugin{arena: newArena()} }
+func New() *Plugin { return &Plugin{} }
+
+// workspace 惰性初始化环形工作区，保证 Plugin{} 零值调用不 panic。
+func (p *Plugin) workspace() *arena {
+	p.once.Do(func() {
+		if p.arena == nil {
+			p.arena = newArena()
+		}
+	})
+	return p.arena
+}
 
 // Meta 实现 algo.Plugin。
 func (p *Plugin) Meta() algo.Meta {
@@ -77,7 +88,7 @@ func (p *Plugin) Arbitrate(ctx context.Context, in *algo.TrafficInput) (*algo.Tr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	slot := p.arena.acquire()
+	slot := p.workspace().acquire()
 	defer slot.mu.Unlock()
 
 	a := newArbiter(in, slot)

@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 上游契约 | `algorithm-contracts.md`（RCS-ALG-CT-001 **v1.3**，第 10 章裁定表） |
+| 上游契约 | `algorithm-contracts.md`（RCS-ALG-CT-001 **v1.4**，实现基线 v1.3；v1.4 为 G-31/G-32 登记） |
 | 上游需求 | REQ-ALG-001/003、REQ-SCH-001/002/003/004/005/006、REQ-CHG-001/002、REQ-NFR-002 |
 | 代码位置 | `internal/algo`（公共契约/校验）、`internal/algo/plugins/<kind>/<name>`（四类插件） |
 | 技术栈 | Golang 1.25，零第三方依赖 |
