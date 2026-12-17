@@ -37,6 +37,7 @@ const publishDialog = ref(false)
 const versionNote = ref('')
 const forcePublish = ref(false)
 const selectedVehicle = ref(null)
+const loadingDraft = ref(true)
 
 const tools = [
   { key: 'select', label: '选择 / 移动', icon: 'target', hint: '拖拽站点移动，空白拖拽框选批量' },
@@ -78,25 +79,66 @@ onMounted(async () => {
   await reload()
 })
 
-async function reload () {
+// FE-001：地图切换必须整图重载，禁止沿用上一张图的 draft（UI-001 / UI-006）。
+watch(() => app.mapId, async (id, oldId) => {
+  if (!id || id === oldId) return
+  const discarded = dirty.value
+  await reload(id)
+  if (id !== app.mapId) return
+  pushToast({
+    kind: discarded ? 'warn' : 'info',
+    title: `已切换到 ${currentMap.value.code}`,
+    message: discarded ? '上一张地图的未保存草稿已丢弃，草稿/版本已按当前地图重载' : '草稿与版本已按当前地图重载',
+    meta: `mapId=${id} · 编辑隔离（UI-006）`
+  })
+})
+
+async function reload (mapId = app.mapId) {
+  loadingDraft.value = true
+  draft.value = null
+  versions.value = []
+  validation.value = null
+  selected.value = null
+  batchIds.value = []
+  undoStack.value = []
+  redoStack.value = []
   try {
-    const [g, v] = await Promise.all([api.getMapGraph(app.mapId), api.listVersions(app.mapId)])
+    const [g, v] = await Promise.all([api.getMapGraph(mapId), api.listVersions(mapId)])
+    // 请求期间再次切图时丢弃旧响应，避免旧图草稿覆盖新图。
+    if (mapId !== app.mapId) return
+    if (g.data?.mapId && g.data.mapId !== app.mapId) {
+      throw new Error(`草稿 mapId=${g.data.mapId} 与当前地图 ${app.mapId} 不一致`)
+    }
     const graph = g.data
     draft.value = graph
     draftVersion.value = graph.draftVersion || 0
     savedJson.value = JSON.stringify(graph)
     versions.value = v.data
-    undoStack.value = []
-    redoStack.value = []
-    validation.value = null
-    selected.value = null
-    batchIds.value = []
     await nextTick()
     mapRef.value?.fit()
     setTimeout(() => mapRef.value?.fit(), 320)
   } catch (e) {
-    toastError('地图草稿加载失败', e)
+    if (mapId === app.mapId) toastError('地图草稿加载失败', e)
+  } finally {
+    if (mapId === app.mapId) loadingDraft.value = false
   }
+}
+
+function assertDraftTarget (action) {
+  if (loadingDraft.value || !draft.value) {
+    pushToast({ kind: 'warn', title: `无法${action}`, message: '地图草稿正在加载，请稍候' })
+    return false
+  }
+  if (draft.value.mapId !== app.mapId) {
+    pushToast({
+      kind: 'err', title: `已阻断跨图${action}`,
+      message: `草稿 mapId=${draft.value.mapId}，当前地图=${app.mapId}；正在重新加载当前地图草稿`,
+      meta: 'FE-001 / UI-006 编辑隔离'
+    })
+    void reload()
+    return false
+  }
+  return true
 }
 
 /* ---------------- 撤销 / 重做 ---------------- */
@@ -315,6 +357,7 @@ function normalizeIssue (i, kind) {
 }
 
 async function runValidate () {
+  if (!assertDraftTarget('校验')) return
   validating.value = true
   tab.value = 'validation'
   try {
@@ -357,10 +400,15 @@ function locate (issue) {
 
 /* ---------------- 发布 / 版本 ---------------- */
 async function openPublish () {
+  if (!assertDraftTarget('发布')) return
   if (!validation.value) {
     await runValidate()
   }
   if (!validation.value) return
+  if (draft.value.mapId !== app.mapId) {
+    pushToast({ kind: 'err', title: '已阻断跨图发布', message: '当前草稿与所选地图不一致，请等待重载完成', meta: 'FE-001 / UI-006' })
+    return
+  }
   if (blockingCount.value) {
     pushToast({ kind: 'err', title: '存在阻断问题，禁止发布', message: `阻断 ${blockingCount.value} 项，请先在“校验”页定位修复` })
     tab.value = 'validation'
@@ -371,6 +419,10 @@ async function openPublish () {
   publishDialog.value = true
 }
 async function doPublish () {
+  if (!assertDraftTarget('发布')) {
+    publishDialog.value = false
+    return
+  }
   if (dirty.value && !validation.value) {
     pushToast({ kind: 'warn', title: '草稿已变更', message: '发布前请重新执行静态校验' })
     return
@@ -406,17 +458,25 @@ async function doPublish () {
   } finally { publishing.value = false }
 }
 function askRollback (v) {
+  if (!assertDraftTarget('回滚')) return
   confirm.value = {
     open: true, kind: 'danger', title: `回滚到 v${v.versionNo}`,
     text: `回滚后调度将立即使用 v${v.versionNo} 的不可变快照（MAP-003 判据 1）。当前运行版本 v${currentVersion.value} 的发布记录保留，回滚动作写审计。`,
     confirmText: '确认回滚',
     action: async () => {
       try {
-        await api.rollbackMap(app.mapId, v.versionNo)
-        const res = await api.listVersions(app.mapId)
-        versions.value = res.data
+        const mapId = app.mapId
+        const res = await api.rollbackMap(mapId, v.versionNo)
+        const list = await api.listVersions(mapId)
+        if (mapId === app.mapId) versions.value = list.data
         confirm.value.open = false
-        pushToast({ kind: 'ok', title: `已回滚到 v${v.versionNo}`, message: '调度核心已切换快照，受影响车辆 9 台已重规划', meta: 'audit_log 已写入' })
+        const vehicles = res.data?.affectedVehicles
+        const tasks = res.data?.affectedTasks
+        pushToast({
+          kind: 'ok', title: `已回滚到 v${v.versionNo}`,
+          message: vehicles == null ? '调度核心已切换快照，回执未返回受影响数量' : `调度核心已切换快照，受影响车辆 ${vehicles} 台${tasks == null ? '' : ` · 任务 ${tasks} 条`}已重规划`,
+          meta: 'audit_log 已写入 · map.rollback'
+        })
       } catch (e) {
         toastError('回滚失败', e)
       }
@@ -424,6 +484,7 @@ function askRollback (v) {
   }
 }
 async function saveDraft () {
+  if (!assertDraftTarget('保存')) return
   try {
     const res = await api.saveMapDraft(app.mapId, draft.value)
     draftVersion.value = res.data.draftVersion
@@ -461,6 +522,10 @@ const issues = computed(() => validation.value ? [...validation.value.blocking.m
 </script>
 
 <template>
+  <div v-if="!draft" class="empty" style="height:100%;align-items:center;justify-content:center;display:flex;flex-direction:column;gap:8px">
+    <span>{{ loadingDraft ? `正在加载 ${currentMap.code} 草稿与版本…` : '草稿加载失败' }}</span>
+    <button v-if="!loadingDraft" class="btn sm" @click="reload()">重新加载</button>
+  </div>
   <div v-if="draft" class="view">
     <!-- 编辑态横幅（UI-006） -->
     <div class="edit-banner">

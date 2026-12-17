@@ -186,10 +186,12 @@ function jumpDevice (a) {
   router.push('/monitor')
 }
 async function retryNotify (a, n) {
+  const channelId = n.channelId || n.channel || ''
+  const channelName = n.channelName || n.channel || channelId || n.name
   try {
-    await api.notifyAlarm(a.id, [n.channelId || n.channel], '人工补发')
+    await api.notifyAlarm(a.id, [channelId], '人工补发')
     await refreshDetail()
-    pushToast({ kind: 'ok', title: '通知已重发', message: `${n.channelName || n.channelId} · 已写入 notify_record`, meta: 'POST /alarms/{id}/notify' })
+    pushToast({ kind: 'ok', title: '通知已重发', message: `${channelName || '渠道'} · 已写入 notify_record`, meta: 'POST /alarms/{id}/notify' })
   } catch (e) {
     if (e.status === 404 || e.status === 405) {
       pushToast({ kind: 'warn', title: '通知重发接口待联调', message: '后端尚未实现 POST /alarms/{id}/notify（C-02）', meta: e.code })
@@ -200,9 +202,10 @@ async function retryNotify (a, n) {
 }
 
 function localExport () {
-  const header = ['告警ID', '等级', '标题', '对象类型', '对象ID', '关联任务', '状态', '次数', '首次发生', '最近发生', '确认人', '关闭人', '关闭原因']
-  const data = rows.value.map(a => [a.id, a.level, a.title, a.objectType, a.objectId, a.taskId || '', a.status, a.count, a.firstAt, a.lastAt, a.ackedBy || '', a.closedBy || '', a.closeReason || ''])
-  return csvDownload(`alarms_${app.mapId}_${Date.now()}.csv`, [header, ...data])
+  // C-13 列名与服务端一致，便于对接方复用解析；csvDownload 自动加 UTF-8 BOM。
+  const header = ['alarmId', 'level', 'status', 'objectType', 'objectId', 'title', 'firstAt', 'lastAt', 'count', 'ackedBy', 'ackedAt', 'closedBy', 'closedAt', 'closeReason']
+  const data = rows.value.map(a => [a.id, a.level, a.status, a.objectType, a.objectId, a.title, a.firstAt, a.lastAt, a.count, a.ackedBy || '', a.ackedAt || '', a.closedBy || '', a.closedAt || '', a.closeReason || ''])
+  return csvDownload(`alarms-${filters.value.from}-${filters.value.to}.csv`, [header, ...data])
 }
 async function exportCsv () {
   if (!filters.value.from || !filters.value.to) {

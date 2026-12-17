@@ -11,6 +11,14 @@ function pageOf (res, items) {
   return res.page || { total: items.length, totalExact: true, nextCursor: '', hasMore: false }
 }
 
+function assertGraphMap (mapId, graph) {
+  if (graph?.mapId && graph.mapId !== mapId) {
+    const err = new Error(`草稿 mapId=${graph.mapId} 与目标地图 ${mapId} 不一致，已阻断跨图写入`)
+    err.code = 'FE-MAP-MISMATCH'
+    throw err
+  }
+}
+
 // 契约 4.2.5 / I-03：对外指令集；当前 BFF 仍为旧指令集，仅在明确不支持时降级重试并标记 compat。
 const LEGACY_COMMANDS = {
   to_standby: 'go_home',
@@ -32,8 +40,10 @@ function unsupported (e) {
   return e && e.code === 'RCS-1001'
 }
 
-// 首次探测到当前 BFF 未实现契约字段后置位，后续直接走兼容分支，避免重复 400 与控制台噪声。
-let legacyBackend = false
+// FE-002：按接口维度协商降级，避免一个端点的 RCS-1001 影响其它端点。
+const legacyCaps = new Set()
+const compatLegacy = key => legacyCaps.has(key)
+const markCompatLegacy = key => legacyCaps.add(key)
 
 export const api = {
   async profile () {
@@ -94,8 +104,8 @@ export const api = {
 
   async controlVehicle (id, command, params = {}) {
     const reason = params.reason || ''
-    // 契约优先：{command, params, confirm}；后端 I-03 未实现时回退旧指令集。
-    if (!legacyBackend) {
+    // 契约优先：{command, params, confirm}；仅当本端点确认未实现时才回退旧指令集。
+    if (!compatLegacy('vehicle.control')) {
       try {
         const res = await request(`/vehicles/${id}/control`, {
           method: 'POST',
@@ -104,7 +114,7 @@ export const api = {
         return { ...res, data: { ...res.data, timeoutMs: res.data?.timeoutMs || 5000 } }
       } catch (e) {
         if (!unsupported(e)) throw e
-        legacyBackend = true
+        markCompatLegacy('vehicle.control')
       }
     }
     const legacy = LEGACY_COMMANDS[command] || command
@@ -136,12 +146,12 @@ export const api = {
   },
 
   async suppressAlarm (id, durationSec, reason) {
-    if (!legacyBackend) {
+    if (!compatLegacy('alarm.suppress')) {
       try {
         return await request(`/alarms/${id}/suppress`, { method: 'POST', body: { durationSec, reason, confirm: true } })
       } catch (e) {
         if (!unsupported(e)) throw e
-        legacyBackend = true
+        markCompatLegacy('alarm.suppress')
       }
     }
     // C-02：当前 BFF 仍为 {seconds}，契约化后移除。
@@ -149,12 +159,12 @@ export const api = {
   },
 
   async notifyAlarm (id, channelIds, reason) {
-    if (!legacyBackend) {
+    if (!compatLegacy('alarm.notify')) {
       try {
         return await request(`/alarms/${id}/notify`, { method: 'POST', body: { channelIds, reason } })
       } catch (e) {
         if (!unsupported(e)) throw e
-        legacyBackend = true
+        markCompatLegacy('alarm.notify')
       }
     }
     // C-02：当前 BFF 仍为 {channel}。
@@ -183,14 +193,17 @@ export const api = {
   },
 
   async saveMapDraft (mapId, graph) {
+    assertGraphMap(mapId, graph)
     return request(`/maps/${mapId}/graph`, { method: 'PUT', body: graph })
   },
 
   async validateMap (mapId, graph) {
+    assertGraphMap(mapId, graph)
     return request(`/maps/${mapId}/validate`, { method: 'POST', body: graph })
   },
 
   async publishMap (mapId, { versionNote, force, graph }) {
+    assertGraphMap(mapId, graph)
     return request(`/maps/${mapId}/publish`, { method: 'POST', body: { versionNote, force, graph } })
   },
 
@@ -207,15 +220,15 @@ export const api = {
   },
 
   async setAreaState (areaId, state, mapId, reason) {
-    // 契约 4.2.4：{mapId, state, reason, confirm}；I-06 当前 BFF 拒绝 confirm，按错误降级重试。
-    if (!legacyBackend) {
+    // 契约 4.2.4：{mapId, state, reason, confirm}；仅本端点不支持时降级。
+    if (!compatLegacy('area.state')) {
       try {
         return await request(`/areas/${areaId}/state`, {
           method: 'POST', body: { mapId, state, reason, confirm: true }
         })
       } catch (e) {
         if (!unsupported(e)) throw e
-        legacyBackend = true
+        markCompatLegacy('area.state')
       }
     }
     return request(`/areas/${areaId}/state`, {
@@ -224,15 +237,15 @@ export const api = {
   },
 
   async manualElevator (id, { action, floor, reason }) {
-    // 契约 4.2.9：{action, floor?, reason, confirm}；I-07 后端仍接收字段 patch，按错误降级重试。
-    if (!legacyBackend) {
+    // 契约 4.2.9：{action, floor?, reason, confirm}；仅本端点不支持时降级 patch。
+    if (!compatLegacy('elevator.manual')) {
       try {
         return await request(`/elevators/${id}/manual`, {
           method: 'POST', body: { action, floor, reason, confirm: true }
         })
       } catch (e) {
         if (!unsupported(e)) throw e
-        legacyBackend = true
+        markCompatLegacy('elevator.manual')
       }
     }
     const patch = LEGACY_ELEVATOR[action] || {}

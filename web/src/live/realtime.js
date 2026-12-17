@@ -19,6 +19,7 @@ export const rt = reactive({
   pollIntervalMs: 3000,
   dropped: 0,
   catchup: 0,
+  catchupMode: '',
   reconnecting: false,
   commands: {},
   feed: [],
@@ -41,6 +42,7 @@ let offlineSince = 0
 let reconnectAttempts = 0
 let eventQueue = []
 let flushTimer = null
+let expectedClose = false
 
 const seen = new Map()
 const SEEN_MAX = 4000
@@ -115,18 +117,24 @@ async function connect () {
       reconnectAttempts = 0
       startPing()
       const prev = rt.mode
+      const hadCursor = !!rt.lastEventId
       // 先按 lastEventId 续传，再订阅，避免“快照后又被旧增量回退”的位置抖动。
-      if (rt.lastEventId) await catchUp()
+      if (hadCursor) await catchUp()
       send({ type: 'subscribe', action: 'subscribe', mapId: currentMapId, mapIds: [currentMapId], topics: rt.selectedTopics, lastEventId: rt.lastEventId })
       // 契约 6.2/6.4：resume 帧；当前 BFF 忽略未知 type，不影响订阅。
       if (rt.lastEventId) send({ type: 'resume', mapId: currentMapId, lastEventId: rt.lastEventId, topics: rt.selectedTopics })
       setModeSilent('ws')
       if (prev !== 'ws') {
+        let message
+        if (!hadCursor) message = '无可用续传游标，已通过订阅全量快照对齐'
+        else if (rt.catchup > 0) message = `已从 lastEventId 续传，追平 ${rt.catchup} 条增量事件`
+        else if (rt.catchupMode === 'snapshot') message = '增量游标不可用，已改用全量快照对齐（追平 0 条增量）'
+        else message = '游标有效，无缺失增量（0 条）'
         rt.onToast?.({
           kind: 'ok',
           title: '实时通道已恢复',
-          message: `已从 lastEventId 续传，追平 ${rt.catchup} 条增量事件（UI-011 判据 1）`,
-          meta: `mode=ws · lastEventId=${rt.lastEventId.slice(0, 12)}…`
+          message,
+          meta: `mode=ws · ${hadCursor ? `lastEventId=${String(rt.lastEventId).slice(0, 12)}…` : 'cursor=none'}`
         })
       }
     }
@@ -139,6 +147,7 @@ async function connect () {
     socket.onclose = ev => {
       stopPing()
       socket = null
+      if (expectedClose) { expectedClose = false; return }
       if (stopped || rt.mode === 'offline') return
       setMode('polling', closeReason(ev.code))
     }
@@ -440,11 +449,13 @@ async function catchUp () {
   if (!currentMapId || !rt.lastEventId) return 0
   let since = rt.lastEventId
   let applied = 0
+  let ok = true
   for (let page = 0; page < 5; page++) {
     let res
     try {
       res = await request('/realtime/snapshot', { query: { mapId: currentMapId, since, limit: 200 } })
     } catch {
+      ok = false
       break
     }
     const events = res.data?.events || []
@@ -453,6 +464,7 @@ async function catchUp () {
     since = events[events.length - 1].eventId || since
   }
   rt.catchup = applied
+  rt.catchupMode = ok ? 'incremental' : 'snapshot'
   if (applied) rt.revision++
   return applied
 }
@@ -463,7 +475,7 @@ export function setMode (mode, reason = '', pollInterval, autoReconnect = true) 
   rt.mode = mode
   rt.reason = reason
   if (mode === 'polling') {
-    if (socket) { try { socket.close() } catch { /* noop */ } socket = null }
+    if (socket) { expectedClose = true; try { socket.close() } catch { /* noop */ } socket = null }
     stopPing()
     offlineSince = offlineSince || Date.now()
     startPolling()

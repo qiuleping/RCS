@@ -79,3 +79,18 @@
 - `cd web && npm run build`：通过（Vite 6，产物 `dist/`）。
 - 工程为纯 JavaScript（Vue 3 SFC + Vite），未配置 `vue-tsc`；以仓库脚本 `npm run build` 为构建判据。
 - 浏览器逐页验收：`monitor / tasks / map-editor / alarms / vehicles / resources` 全量加载，控制台无 JS 异常或 Vue 警告；任务导出、告警屏蔽、车辆控制、地图发布、降级/恢复均实测通过。
+
+## 7. 测试结论回退修复（FE-001～FE-008）
+
+| ID | 修复内容 | 实测证据 |
+| --- | --- | --- |
+| FE-001（P0） | 地图编辑监听 `app.mapId`，切图即清空并整图重载 draft/versions；加载期间禁用编辑；`assertDraftTarget` 在保存/校验/发布/回滚前校验 `draft.mapId===app.mapId`；`api.saveMapDraft/validateMap/publishMap` 增加 `FE-MAP-MISMATCH` 兜底拦截；切换后提示使用 `currentMap.value.code` | WH-MAIN → CROSS-1 后保存：`PUT /maps/12bb2814…/graph`，body `mapId=12bb2814…`（不再为 WH-MAIN），保存成功、无 RCS-1001；跨图请求被前端与 API 双重阻断 |
+| FE-002（P1） | 移除模块级 `legacyBackend`，改为按能力键 `vehicle.control / area.state / elevator.manual / alarm.suppress / alarm.notify` 分别协商降级 | 先区域封锁再电梯呼梯：区域首包 `{mapId,state,reason,confirm:true}` 降级；电梯仍先发契约 `{action:"call",floor:1,reason,confirm:true}`，之后才降级 patch，互不影响 |
+| FE-003（P1） | 导出先调 `GET /tasks/export` 并核对行数；少于筛选总数时按同一筛选 cursor 分页补全，生成 C-13 对齐列名 CSV（含 UTF-8 BOM），toast 明确“服务端仅返回 N 行，已补全为 M 行” | 默认筛选 336 条：导出文件 337 行（表头+336）、BOM 正确；toast“服务端仅返回 50 行，已按筛选分页补全为 336 行（筛选总数 336）” |
+| FE-004（P2） | 通知重发渠道读取 `channelName → channel → channelId` 回退 | 重发成功 toast 显示具体渠道名，不再出现 `undefined` |
+| FE-005（P2） | 主动关闭 WS（降级/切换）时置 `expectedClose`，`onclose` 不再用 `ws_unavailable` 覆盖服务端 `degraded.reason` | `degraded(queue_overflow,…)` 后 `rt.reason` 保持 `queue_overflow`，UI 显示降级轮询周期 |
+| FE-006（P2） | 续传记录 `catchupMode=incremental/snapshot`；恢复提示区分“追平 N 条”“游标有效 0 条”“游标不可用，已全量快照对齐”“无可用游标” | 游标非法时提示改为“增量游标不可用，已改用全量快照对齐（追平 0 条增量）”，不再声称增量续传成功 |
+| FE-007（P3） | 回滚 toast 使用响应 `affectedVehicles/affectedTasks`，缺失时明确“回执未返回受影响数量” | 不再硬编码 9 台；回显与 `map.rollback` 响应一致 |
+| FE-008（P3） | 告警本地 CSV 表头改为 C-13 列：`alarmId, level, status, objectType, objectId, title, firstAt, lastAt, count, ackedBy, ackedAt, closedBy, closedAt, closeReason` | 下载文件首行与 C-13 完全一致，BOM 正确；服务端 `/alarms/export` 阻塞时仍按同一列名本地兜底 |
+
+验证：`npm run build` 通过；上述 FE-001/002/003/004/008 在真实 BFF + Chrome CDP 环境复测通过；FE-005/006/007 为状态回执与文案修正，已做代码路径核对。后端 BE-001～BE-010 仍按阻塞项登记，前端保留契约优先兼容降级。

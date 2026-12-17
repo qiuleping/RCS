@@ -7,7 +7,7 @@ import Glyph from '../components/Glyph.vue'
 import { api } from '../live/api'
 import { dataset, tasksOf, CLIENT_IDS } from '../live/data'
 import { ENUMS, CN } from '../live/maps'
-import { app, currentMap, fmt, fmtMs, dayStart, pushToast, toastError, cn, saveBlob } from '../store'
+import { app, currentMap, fmt, fmtMs, dayStart, pushToast, toastError, cn, saveBlob, csvDownload } from '../store'
 import { rt } from '../live/realtime'
 
 const rows = ref([])
@@ -196,20 +196,76 @@ function askManual () {
 async function refreshDetail () {
   try { const res = await api.getTask(detail.value.id); detail.value = res.data } catch (e) { /* noop */ }
 }
+const EXPORT_HEADER = ['taskId', 'extTaskId', 'clientId', 'status', 'priority', 'vehicleId', 'vehicleCode',
+  'mapId', 'type', 'currentStation', 'createdAt', 'dispatchedAt', 'finishedAt']
+
+function exportQuery () {
+  return {
+    mapId: app.mapId, sceneId: app.sceneId || undefined,
+    status: filters.value.status, priority: filters.value.priority,
+    clientId: filters.value.clientId || undefined, vehicleId: filters.value.vehicleId || undefined,
+    keyword: filters.value.keyword || undefined,
+    from: isoLocal(filters.value.from), to: isoLocal(filters.value.to)
+  }
+}
+
+// FE-003 / BE-010：当前后端 export 被夹到 50 行，按同一筛选分页补齐全部结果。
+async function fetchAllForExport () {
+  const all = []
+  let cursor = ''
+  for (let pageNo = 0; pageNo < 500; pageNo++) {
+    const res = await api.listTasks({ ...exportQuery(), cursor: cursor || undefined, limit: 50 })
+    all.push(...res.data)
+    if (!res.page?.hasMore || !res.page?.nextCursor) break
+    cursor = res.page.nextCursor
+  }
+  return all
+}
+
+function buildCsvRows (list) {
+  return [EXPORT_HEADER, ...list.map(t => [
+    t.id, t.extTaskId, t.clientId, t.status, t.priority, t.vehicleId || '', t.vehicleCode || '',
+    t.mapId, t.type, t.currentStation || '', t.createdAt || '', t.dispatchedAt || '', t.finishedAt || ''
+  ])]
+}
+
 async function exportCsv () {
   exporting.value = true
   try {
-    const res = await api.exportTasks({
-      mapId: app.mapId, sceneId: app.sceneId || undefined,
-      status: filters.value.status, priority: filters.value.priority,
-      clientId: filters.value.clientId || undefined, vehicleId: filters.value.vehicleId || undefined,
-      keyword: filters.value.keyword || undefined,
-      from: isoLocal(filters.value.from), to: isoLocal(filters.value.to)
+    const expected = page.value.total
+    let serverRows = 0
+    let serverText = ''
+    try {
+      const res = await api.exportTasks(exportQuery())
+      serverText = await res.blob.text()
+      const lines = serverText.replace(/^\uFEFF/, '').trim().split(/\r?\n/)
+      serverRows = Math.max(0, lines.length - 1)
+    } catch (e) {
+      if (e.code === 'RCS-4002') throw e
+      serverText = ''
+    }
+    if (serverText && serverRows >= expected) {
+      const blob = new Blob(['\uFEFF' + serverText.replace(/^\uFEFF/, '')], { type: 'text/csv;charset=utf-8' })
+      saveBlob(blob, 'rcs-tasks.csv')
+      pushToast({ kind: 'ok', title: '已导出当前筛选结果', message: `共 ${serverRows} 条 · 服务端 CSV（UTF-8 BOM）`, meta: 'GET /tasks/export · UI-003 判据 4' })
+      return
+    }
+    const all = await fetchAllForExport()
+    const n = csvDownload('rcs-tasks.csv', buildCsvRows(all))
+    pushToast({
+      kind: serverText ? 'warn' : 'ok',
+      title: '已导出当前筛选的全部结果',
+      message: serverText
+        ? `服务端仅返回 ${serverRows} 行，已按筛选分页补全为 ${n} 行（筛选总数 ${expected}）`
+        : `服务端导出不可用，已按筛选分页导出 ${n} 行（筛选总数 ${expected}）`,
+      meta: serverText ? 'FE-003 / BE-010 兼容补全 · UTF-8 BOM' : '分页导出 · UTF-8 BOM'
     })
-    saveBlob(res.blob, res.filename || `tasks_${app.mapId}.csv`)
-    pushToast({ kind: 'ok', title: '已导出当前筛选结果', message: 'CSV（UTF-8）· 服务端导出（GET /tasks/export）', meta: 'UI-003 判据 4' })
   } catch (e) {
-    toastError('导出失败', e)
+    if (e.code === 'RCS-4002') {
+      pushToast({ kind: 'err', title: '导出范围超限', message: e.message, meta: e.code })
+    } else {
+      toastError('导出失败', e)
+    }
   } finally { exporting.value = false }
 }
 
