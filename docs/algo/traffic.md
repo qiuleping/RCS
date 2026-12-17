@@ -113,9 +113,14 @@
 | 等待图 + SCC | O(V+E) | V≤c，E≤c+等待边 |
 | 空间 | O(c + 锁数) | 锁表副本、排序切片、SCC 栈 |
 
-基准（v1.0 回归后）：2000 竞争者 ≈1.2–1.5ms/次，1064 allocs/op、1.23MB/op（修复前 2.9–3.4ms、9150 allocs/op、2.18MB/op）；
-独立探针 p99 2.30–2.76ms（5 次×300 样本，目标 ≤3ms，硬超时 10ms）。分配优化包括：`grantSet` 内联、
-`slices.SortStableFunc` 替代反射排序、输出/锁缓冲预分配、移除中间 reasons map。
+基准（v1.3）：2000 竞争者 ≈0.67ms/次，**7 allocs/op、1.06KB/op**（v1.2 为 1.2–1.5ms、1064 allocs/op、
+1.23MB/op；v1.1 为 2.9–3.4ms、9150 allocs/op、2.18MB/op）；独立探针 p99 0.70–1.15ms（5 次×300 样本，
+目标 ≤3ms，硬超时 10ms）。
+
+分配优化：**2 槽环形工作区**复用输出切片/Reasons 映射/锁定表/索引（宿主须在本周期内消费输出，
+跨周期持有需复制；并发调用由槽位互斥保护）、锁键整数化（`lockIdx` + 每锁数组替代 map）、
+`lockBuf`/`grantRest` 预分配、固定中文理由常量（去掉逐车字符串拼接）、等待图无边界时不分配、
+`slices.SortStableFunc` 替代反射排序。单次分配上限见 `TestSingleAllocationBound`（≤375KiB）。
 
 ## 6. 边界条件
 

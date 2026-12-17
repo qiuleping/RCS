@@ -7,11 +7,21 @@ import (
 	"github.com/qiuleping/RCS/internal/algo"
 )
 
+// waitEdge 等待图边（复用缓冲，避免逐周期分配）。
+type waitEdge struct {
+	from string
+	to   string
+	lock string
+}
+
 // detectDeadlocks 基于等待图（宿主预检测 + 从锁表推导）找强连通环，
 // 每个环选一个受害者让行/回退，并从本轮仲裁中排除。
 func (a *arbiter) detectDeadlocks(out *algo.TrafficOutput) map[string]bool {
-	victims := make(map[string]bool)
+	victims := a.slot.victims
 	graph := a.waitGraph()
+	if len(graph) == 0 {
+		return victims
+	}
 	sccs := stronglyConnected(graph)
 	// 稳定输出：按环内最小车辆 ID 排序
 	sort.SliceStable(sccs, func(i, j int) bool { return minString(sccs[i]) < minString(sccs[j]) })
@@ -26,7 +36,11 @@ func (a *arbiter) detectDeadlocks(out *algo.TrafficOutput) map[string]bool {
 			continue
 		}
 		victims[victim] = true
-		c := a.byID[victim]
+		idx, ok := a.slot.byID[victim]
+		if !ok {
+			continue
+		}
+		c := &a.in.Contenders[idx]
 
 		strategy := algo.DeadlockStrategyYield
 		if a.rollbackMs > 0 && c.WaitedMs >= a.rollbackMs {
@@ -43,7 +57,7 @@ func (a *arbiter) detectDeadlocks(out *algo.TrafficOutput) map[string]bool {
 		release := a.releaseFor(victim)
 		for _, l := range release {
 			// TH-9：本批次释放的锁不得再授权给任何车辆。
-			a.released[lockID(l)] = true
+			a.slot.released[a.slot.lockIdx[l.Key]] = true
 		}
 		if strategy == algo.DeadlockStrategyRollback {
 			out.Rollbacks = append(out.Rollbacks, algo.Rollback{
@@ -74,31 +88,37 @@ func (a *arbiter) detectDeadlocks(out *algo.TrafficOutput) map[string]bool {
 	return victims
 }
 
-// waitGraph 合并宿主等待图与从锁表推导的等待边。
+// waitGraph 合并宿主等待图与从锁表推导的等待边；无边时不分配图结构。
 func (a *arbiter) waitGraph() map[string]map[string]string {
-	g := make(map[string]map[string]string, len(a.in.Contenders))
-	add := func(from, to, lock string) {
-		if from == "" || to == "" || from == to {
-			return
-		}
-		if g[from] == nil {
-			g[from] = make(map[string]string, 2)
-		}
-		if _, ok := g[from][to]; !ok {
-			g[from][to] = lock
-		}
-	}
+	s := a.slot
+	s.edges = s.edges[:0]
 	for _, e := range a.in.WaitGraph {
-		add(e.From, e.To, e.Lock)
+		s.edges = append(s.edges, waitEdge{from: e.From, to: e.To, lock: e.Lock})
 	}
 	for i := range a.in.Contenders {
 		c := &a.in.Contenders[i]
 		if lock, ok := a.firstHeldByOther(c); ok {
-			for _, h := range a.owners[lock.Key] {
+			idx := s.lockIdx[lock.Key]
+			for _, h := range s.owners[idx] {
 				if h.VehicleID != c.VehicleID {
-					add(c.VehicleID, h.VehicleID, lock.Key)
+					s.edges = append(s.edges, waitEdge{from: c.VehicleID, to: h.VehicleID, lock: lock.Key})
 				}
 			}
+		}
+	}
+	if len(s.edges) == 0 {
+		return nil
+	}
+	g := make(map[string]map[string]string, len(s.edges))
+	for _, e := range s.edges {
+		if e.from == "" || e.to == "" || e.from == e.to {
+			continue
+		}
+		if g[e.from] == nil {
+			g[e.from] = make(map[string]string, 2)
+		}
+		if _, ok := g[e.from][e.to]; !ok {
+			g[e.from][e.to] = e.lock
 		}
 	}
 	return g
@@ -106,8 +126,9 @@ func (a *arbiter) waitGraph() map[string]map[string]string {
 
 // firstHeldByOther 返回第一个已被其他车辆持有（未过期）的请求锁。
 func (a *arbiter) firstHeldByOther(c *algo.AccessRequest) (algo.LockRef, bool) {
+	s := a.slot
 	for _, l := range c.Requested {
-		for _, h := range a.owners[l.Key] {
+		for _, h := range s.owners[s.lockIdx[l.Key]] {
 			if h.VehicleID != c.VehicleID {
 				return l, true
 			}
@@ -122,11 +143,12 @@ func (a *arbiter) pickVictim(cycle []string) string {
 	bestRank := 99
 	var bestWait int64
 	for _, v := range cycle {
-		c, ok := a.byID[v]
+		idx, ok := a.slot.byID[v]
 		if !ok {
 			continue // 非本轮竞争者无法让行
 		}
-		rank := algo.PriorityRank(c.Priority)
+		c := &a.in.Contenders[idx]
+		rank := int(a.slot.ranks[idx])
 		if a.agingMs > 0 && c.WaitedMs >= a.agingMs && rank < 2 {
 			rank = 2
 		}
