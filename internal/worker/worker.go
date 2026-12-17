@@ -51,10 +51,10 @@ func (w *Worker) runOnce(ctx context.Context) {
 	} else if n > 0 {
 		w.Logger.Info("车辆恢复在线，已关闭离线告警", "alarms", n)
 	}
-	if n, err := w.Store.CompleteAreaClearing(ctx); err != nil {
-		w.Logger.Warn("区域清场完成处理失败", "err", err)
+	if n, err := w.Store.ConvergeAreaStates(ctx); err != nil {
+		w.Logger.Warn("区域状态收敛失败", "err", err)
 	} else if n > 0 {
-		w.Logger.Info("区域清场完成，已转 locked", "areas", n)
+		w.Logger.Info("区域状态已自动收敛为 locked", "areas", n)
 	}
 }
 

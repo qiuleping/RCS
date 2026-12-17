@@ -448,20 +448,20 @@ func (s *Store) SetAreaState(ctx context.Context, mapID, areaID, state, reason, 
 	return nil, ErrNotFound
 }
 
-// CompleteAreaClearing 清场完成（区内已无车）自动转 locked（ARE-004 裁定 C-06 / D-08）。
-func (s *Store) CompleteAreaClearing(ctx context.Context) (int, error) {
-	rows, err := s.PG.Query(ctx, `SELECT a.map_id::text, a.area_id FROM rcs.map_area a
-		WHERE a.state='clearing' AND NOT EXISTS (
+// ConvergeAreaStates 区域状态自动收敛（ARE-004）：locking/clearing 且区内无车时转 locked。
+func (s *Store) ConvergeAreaStates(ctx context.Context) (int, error) {
+	rows, err := s.PG.Query(ctx, `SELECT a.map_id::text, a.area_id, a.state FROM rcs.map_area a
+		WHERE a.state IN ('locking','clearing') AND NOT EXISTS (
 			SELECT 1 FROM rcs.vehicle v WHERE v.map_id=a.map_id
 			  AND COALESCE(v.position->>'areaId','')=a.area_id AND v.deleted_at IS NULL)`)
 	if err != nil {
 		return 0, err
 	}
-	type areaKey struct{ mapID, areaID string }
+	type areaKey struct{ mapID, areaID, state string }
 	var keys []areaKey
 	for rows.Next() {
 		var k areaKey
-		if err := rows.Scan(&k.mapID, &k.areaID); err != nil {
+		if err := rows.Scan(&k.mapID, &k.areaID, &k.state); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -470,10 +470,14 @@ func (s *Store) CompleteAreaClearing(ctx context.Context) (int, error) {
 	rows.Close()
 	done := 0
 	for _, k := range keys {
+		reason := "清场完成自动转封锁"
+		if k.state == "locking" {
+			reason = "区内无车，locking 自动生效"
+		}
 		err := s.Tx(ctx, func(tx pgx.Tx) error {
-			tag, err := tx.Exec(ctx, `UPDATE rcs.map_area SET state='locked', state_reason='清场完成自动转封锁',
+			tag, err := tx.Exec(ctx, `UPDATE rcs.map_area SET state='locked', state_reason=$3,
 				state_changed_at=now(), state_changed_by='rcs-worker'
-				WHERE map_id=$1 AND area_id=$2 AND state='clearing'`, k.mapID, k.areaID)
+				WHERE map_id=$1 AND area_id=$2 AND state=$4`, k.mapID, k.areaID, reason, k.state)
 			if err != nil {
 				return err
 			}
@@ -481,13 +485,13 @@ func (s *Store) CompleteAreaClearing(ctx context.Context) (int, error) {
 				return nil
 			}
 			if err := InsertAudit(ctx, tx, "rcs-worker", "area.state", "area", k.areaID,
-				map[string]any{"state": "clearing"}, map[string]any{"state": "locked"}, "清场完成自动转封锁", "", ""); err != nil {
+				map[string]any{"state": k.state}, map[string]any{"state": "locked"}, reason, "", ""); err != nil {
 				return err
 			}
 			ev := map[string]any{"eventId": "evt-" + fmt.Sprintf("%d", time.Now().UnixNano()), "type": "area.state", "version": 1,
 				"occurredAt": NowISO(), "mapId": k.mapID, "shardKey": k.mapID,
 				"payload": map[string]any{"mapId": k.mapID, "areaId": k.areaID, "state": "locked", "vehiclesInArea": 0,
-					"reason": "清场完成自动转封锁", "by": "rcs-worker"}}
+					"reason": reason, "by": "rcs-worker"}}
 			return InsertOutbox(ctx, tx, ev["eventId"].(string), "ev:resource", k.mapID, ev)
 		})
 		if err != nil {

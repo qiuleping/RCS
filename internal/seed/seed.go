@@ -280,9 +280,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			battery,position,last_heartbeat_at,lifecycle,protocol,protocol_meta,version)
 			VALUES ($1,$2,$3,NULLIF($4,'')::uuid,NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),$9,$10,$11,$12,$13,$14,$15)
 			ON CONFLICT (code) DO UPDATE SET map_id=EXCLUDED.map_id, status=EXCLUDED.status, position=EXCLUDED.position,
-				battery=EXCLUDED.battery, last_heartbeat_at=EXCLUDED.last_heartbeat_at RETURNING id::text`,
+				battery=EXCLUDED.battery, last_heartbeat_at=EXCLUDED.last_heartbeat_at, lifecycle=EXCLUDED.lifecycle RETURNING id::text`,
 			vcode(v.MapID, v.Code), ids.Type[v.TypeCode], mapID, ids.Scene[v.SceneID], v.HomeAreaID, v.Token, v.Status, v.InternalStatus,
-			v.Battery, jsonBytes(v.Position), time.Now(), defStr(v.Lifecycle, "active"),
+			v.Battery, jsonBytes(v.Position), time.Now(), seedLifecycle(v),
 			defStr(v.Protocol, "private-http"), jsonBytes(v.ProtocolMeta), v.Version).Scan(&id)
 		if err != nil {
 			return fmt.Errorf("插入车辆 %s: %w", v.Code, err)
@@ -638,6 +638,16 @@ func defStr(v, def string) string {
 		return def
 	}
 	return v
+}
+
+// seedLifecycle 计划离线车辆（种子中 status=offline）标记为 maintenance，
+// 与“心跳丢失”区分：网关预热只恢复 lifecycle=active 的车辆（P3-02）。
+func seedLifecycle(v DemoVehicle) string {
+	lc := defStr(v.Lifecycle, "active")
+	if v.Status == "offline" && lc == "active" {
+		return "maintenance"
+	}
+	return lc
 }
 
 func defInt(v, def int) int {

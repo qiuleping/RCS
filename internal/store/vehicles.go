@@ -112,7 +112,7 @@ type VehiclePageFilter struct {
 
 const (
 	defaultVehiclePageLimit = 200
-	maxVehiclePageLimit     = 500
+	maxVehiclePageLimit     = 200 // 与 /tasks 统一：单页最大 200（P3-01）
 )
 
 // ListVehiclesPage keyset 分页（按 code 升序），额外返回总数与下一页游标。

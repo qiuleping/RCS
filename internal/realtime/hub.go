@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/gorilla/websocket"
+	"github.com/qiuleping/RCS/internal/platform/metrics"
 )
 
 // ioctlSIOCOUTQ 返回套接字内核发送队列未发送字节数（Linux）。
@@ -25,15 +26,18 @@ type Event struct {
 }
 
 const (
-	batchWindow    = 50 * time.Millisecond
-	maxPending     = 2000
-	dropOldAbove   = 500
-	degradedAfter  = 500
-	writeTimeout   = 30 * time.Second
-	slowWriteAfter = time.Second
-	ctrlQueue      = 8
-	// sendQueueHighWater：内核发送队列积压阈值，超过即视为慢消费者，暂停写数据帧。
-	sendQueueHighWater = 128 * 1024
+	batchWindow   = 50 * time.Millisecond
+	maxPending    = 2000
+	dropOldAbove  = 500
+	degradedAfter = 500
+
+	// 位置事件容量与丢弃口径（P2-02）：
+	//   单连接 pending 上限 maxPending；位置事件超过 dropOldAbove 起丢弃最旧（每车合并后正常 ≤ 车数）。
+	//   丢弃计入 rcs_ws_position_dropped_total，连接关闭时输出 positionDropRate，健康客户端应为 0。
+	writeTimeout       = 30 * time.Second
+	slowWriteAfter     = time.Second
+	ctrlQueue          = 8
+	sendQueueHighWater = 1 << 20 // 1MB：高于单帧 snapshot（500 车约 300KB），避免健康客户端误报
 	// WS 关闭码（api-contract 6.5）
 	closeAuthFailed = 4401
 	closeSlowClient = 4408
@@ -55,6 +59,9 @@ type client struct {
 	user     string
 	connID   string
 	degraded bool
+	// 位置事件入队/丢弃计数，用于丢弃率观测与门禁（P2-02）。
+	posEnqueued int64
+	posDropped  int64
 }
 
 type Hub struct {
@@ -123,7 +130,7 @@ func (c *client) enqueue(ev Event) {
 		}
 	}
 	degradedNow := false
-	if len(c.pending) >= dropOldAbove && ev.Topic == "vehicle.position" {
+	if len(c.pending) > dropOldAbove && ev.Topic == "vehicle.position" {
 		c.dropOldestPositionLocked()
 		degradedNow = c.markDegradedLocked("queue_overflow")
 	}
@@ -140,7 +147,12 @@ func (c *client) enqueue(ev Event) {
 		}
 	}
 	c.pending = append(c.pending, ev)
-	if len(c.pending) >= degradedAfter && c.markDegradedLocked("queue_overflow") {
+	if ev.Topic == "vehicle.position" {
+		c.posEnqueued++
+		metrics.Inc("rcs_ws_position_enqueued_total")
+	}
+	// 严格大于 500 才降级：500 车全量位置合并后正好 500 条，不应误判为积压（P2-02）。
+	if len(c.pending) > degradedAfter && c.markDegradedLocked("queue_overflow") {
 		degradedNow = true
 	}
 	c.mu.Unlock()
@@ -183,6 +195,8 @@ func (c *client) dropOldestPositionLocked() {
 	for i, ev := range c.pending {
 		if ev.Topic == "vehicle.position" {
 			c.pending = append(c.pending[:i], c.pending[i+1:]...)
+			c.posDropped++
+			metrics.Inc("rcs_ws_position_dropped_total")
 			return
 		}
 	}
@@ -191,12 +205,19 @@ func (c *client) dropOldestPositionLocked() {
 
 func (c *client) dropAllPositionsLocked() {
 	out := c.pending[:0]
+	dropped := 0
 	for _, ev := range c.pending {
 		if ev.Topic != "vehicle.position" {
 			out = append(out, ev)
+		} else {
+			dropped++
 		}
 	}
 	c.pending = out
+	if dropped > 0 {
+		c.posDropped += int64(dropped)
+		metrics.Add("rcs_ws_position_dropped_total", int64(dropped))
+	}
 }
 
 // match 订阅过滤：topic + mapId + floorIds/areaIds（api-contract 6.1）。
@@ -284,50 +305,26 @@ func (c *client) writeLoop() {
 	ping := time.NewTicker(25 * time.Second)
 	defer ping.Stop()
 	for {
-		congested := c.congested()
-		if congested {
+		// 拥塞：不消费 wake，保留唤醒；待内核发送队列排空后回到顶部统一 flush。
+		if c.congested() {
 			c.mu.Lock()
 			first := c.markDegradedLocked("queue_overflow")
 			c.mu.Unlock()
 			if first {
 				c.pushDegraded("queue_overflow")
 			}
+			time.Sleep(20 * time.Millisecond)
+			continue
 		}
-		// 控制帧优先：degraded 必须在数据帧之前送达；拥塞时先不写，待队列排空。
-		if !congested {
-			if raw, ok := c.popCtrl(); ok {
-				if !c.writeFrame(websocket.TextMessage, raw) {
-					return
-				}
-				continue
-			}
-		}
-		ctrlCh := c.ctrl
-		sendCh := c.send
-		if congested {
-			ctrlCh, sendCh = nil, nil
-		}
-		select {
-		case raw, ok := <-ctrlCh:
-			if !ok {
-				return
-			}
+		// 控制帧优先：degraded 必须在数据帧之前送达。
+		if raw, ok := c.popCtrl(); ok {
 			if !c.writeFrame(websocket.TextMessage, raw) {
 				return
 			}
-		case raw, ok := <-sendCh:
-			if !ok {
-				return
-			}
-			if !c.writeFrame(websocket.TextMessage, raw) {
-				return
-			}
-		case <-c.wake:
-			if congested {
-				// 慢消费者：保留 pending（按阈值丢弃最旧位置），等内核队列排空后继续。
-				time.Sleep(40 * time.Millisecond)
-				continue
-			}
+			continue
+		}
+		// pending 非空即 flush：任何路径都不得只消费 wake 而不冲洗 pending（P2-01）。
+		if c.hasPending() {
 			timer := time.NewTimer(batchWindow)
 		wait:
 			for {
@@ -335,7 +332,7 @@ func (c *client) writeLoop() {
 				case <-timer.C:
 					break wait
 				case <-c.wake:
-					// 合并窗口内继续累积
+					// 合并窗口内继续累积；窗口到期后统一取走全部 pending。
 				}
 			}
 			events := c.takeBatch()
@@ -349,6 +346,25 @@ func (c *client) writeLoop() {
 			if !c.writeFrame(websocket.TextMessage, raw) {
 				return
 			}
+			continue
+		}
+		select {
+		case <-c.wake:
+			// 仅作唤醒，回到顶部统一 flush，避免丢失唤醒导致 pending 滞留。
+		case raw, ok := <-c.send:
+			if !ok {
+				return
+			}
+			if !c.writeFrame(websocket.TextMessage, raw) {
+				return
+			}
+		case raw, ok := <-c.ctrl:
+			if !ok {
+				return
+			}
+			if !c.writeFrame(websocket.TextMessage, raw) {
+				return
+			}
 		case <-ping.C:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
@@ -357,6 +373,12 @@ func (c *client) writeLoop() {
 			}
 		}
 	}
+}
+
+func (c *client) hasPending() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.pending) > 0
 }
 
 // congested 读取内核发送队列字节数，判断客户端是否已停止消费。
@@ -419,8 +441,14 @@ func (c *client) shutdown(code int, reason string) {
 		return
 	}
 	c.closed = true
+	enq, drop := c.posEnqueued, c.posDropped
 	c.mu.Unlock()
-	slog.Warn("ws 关闭连接", "connectionId", c.connID, "code", code, "reason", reason)
+	rate := 0.0
+	if enq > 0 {
+		rate = float64(drop) / float64(enq)
+	}
+	slog.Warn("ws 关闭连接", "connectionId", c.connID, "code", code, "reason", reason,
+		"positionsEnqueued", enq, "positionsDropped", drop, "positionDropRate", rate)
 	_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if raw, err := json.Marshal(map[string]any{"type": "degraded", "mode": "polling", "pollIntervalMs": 3000, "reason": "ws_unavailable"}); err == nil {
 		// 慢消费者恢复读取后应能收到 degraded + 关闭帧，因此给控制帧留出排空窗口（6s）。

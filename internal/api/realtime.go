@@ -2,15 +2,15 @@ package api
 
 import (
 	"net/http"
+	"time"
 
-	"github.com/google/uuid"
 	"github.com/qiuleping/RCS/internal/platform/httpx"
 	"github.com/qiuleping/RCS/internal/realtime"
 )
 
 func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
-	ticket := uuid.NewString()
-	if err := realtime.IssueTicket(r.Context(), s.Store.RDB, s.Cfg.Env, ticket, httpx.Actor(r.Context()), 60_000_000_000); err != nil {
+	ticket := realtime.NewTicket(60 * time.Second)
+	if err := realtime.IssueTicket(r.Context(), s.Store.RDB, s.Cfg.Env, ticket, httpx.Actor(r.Context()), 60*time.Second); err != nil {
 		s.fail(w, r, err)
 		return
 	}
