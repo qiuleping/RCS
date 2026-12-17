@@ -293,18 +293,41 @@ func TestPlanFixtures(t *testing.T) {
 		}
 	})
 
-	t.Run("同站路径仍有理由", func(t *testing.T) {
+	t.Run("同站路径输出 same_station", func(t *testing.T) {
 		g := simpleFloor()
 		in := planInput(g, "S", "S")
 		out, err := p.Plan(context.Background(), in)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(out.Segments) != 1 || len(out.Segments[0].Stations) != 1 {
-			t.Fatalf("同站应输出 1 段 1 站: %s", describe(out))
+		if len(out.Segments) != 1 || len(out.Segments[0].Stations) != 1 || len(out.Segments[0].Edges) != 0 {
+			t.Fatalf("同站应输出单段零边路径: %s", describe(out))
 		}
-		if len(out.Reasons) == 0 {
-			t.Fatal("ALG-011：Reasons 至少 1 条")
+		if len(out.ElevatorChoices) != 0 || out.TotalCost != 0 || out.LengthM != 0 || out.EtaSec != 0 {
+			t.Fatalf("同站路径不得有电梯/代价: %s", describe(out))
+		}
+		if !hasReason(out, algo.PlanReasonSameStation) {
+			t.Fatalf("PH-10：同站必须含 same_station，实际 %+v", out.Reasons)
+		}
+		if err := algo.ValidatePlan(in, out); err != nil {
+			t.Fatalf("校验失败: %v", err)
+		}
+	})
+
+	t.Run("全部途经点相同输出 same_station", func(t *testing.T) {
+		g := simpleFloor()
+		in := planInput(g, "S", "S")
+		in.Waypoints = []algo.Waypoint{
+			{Station: mustStation(t, g, "S"), Kind: algo.WaypointStart},
+			{Station: mustStation(t, g, "S"), Kind: algo.WaypointVia},
+			{Station: mustStation(t, g, "S"), Kind: algo.WaypointGoal},
+		}
+		out, err := p.Plan(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Segments) != 1 || len(out.Segments[0].Edges) != 0 || !hasReason(out, algo.PlanReasonSameStation) {
+			t.Fatalf("多途经点同站仍应单段零边 + same_station: %s", describe(out))
 		}
 		if err := algo.ValidatePlan(in, out); err != nil {
 			t.Fatalf("校验失败: %v", err)

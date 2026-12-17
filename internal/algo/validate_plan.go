@@ -25,16 +25,29 @@ func ValidatePlan(in *PlanInput, out *PlanOutput) error {
 	if len(out.Segments) == 0 {
 		return invalid("PH-5", "Segments 为空")
 	}
+	// PH-10 Reason：≥1 条且 code 在契约 4.3 白名单；全部途经点相同时必须含
+	// same_station，非全同不得含 same_station（契约 v1.2）。
 	if len(out.Reasons) == 0 {
-		return invalid("4.3", "Reasons 至少 1 条")
+		return invalid("PH-10", "Reasons 至少 1 条")
 	}
+	hasSameStation := false
 	for i, r := range out.Reasons {
 		if !ValidPlanReason(r.Code) {
-			return invalid("4.3", "Reasons[%d] code %q 不在契约枚举内", i, r.Code)
+			return invalid("PH-10", "Reasons[%d] code %q 不在契约白名单内", i, r.Code)
+		}
+		if r.Code == PlanReasonSameStation {
+			hasSameStation = true
 		}
 		if err := validReason(r.Message); err != nil {
 			return err
 		}
+	}
+	allSame := sameStations(in.Waypoints)
+	if allSame && !hasSameStation {
+		return invalid("PH-10", "全部途经点相同但缺少 same_station 原因")
+	}
+	if !allSame && hasSameStation {
+		return invalid("PH-10", "途经点并非全部相同，不得返回 same_station")
 	}
 	if !finite(out.TotalCost) || !finite(out.LengthM) || !finite(out.EtaSec) {
 		return invalid("PH-9", "汇总数值非法")
@@ -242,4 +255,18 @@ func containsInt(list []int, v int) bool {
 		}
 	}
 	return false
+}
+
+// sameStations 判断全部途经点是否为同一站点（PH-10 / 4.3 same_station 条件）。
+func sameStations(wps []Waypoint) bool {
+	if len(wps) == 0 {
+		return false
+	}
+	id := wps[0].Station.StationID
+	for _, wp := range wps[1:] {
+		if wp.Station.StationID != id {
+			return false
+		}
+	}
+	return true
 }

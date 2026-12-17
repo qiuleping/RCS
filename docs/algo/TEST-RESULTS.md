@@ -4,7 +4,7 @@
 | --- | --- |
 | 日期 | 2026-12-17 |
 | 环境 | Linux amd64，Go 1.25.1，AMD EPYC 9Y24（单线程基准） |
-| 契约 | RCS-ALG-CT-001 **v1.1**（第 10 章裁定表、第 11 章变更记录） |
+| 契约 | RCS-ALG-CT-001 **v1.2**（第 10 章裁定表、第 11 章变更记录） |
 | 源码 | `internal/algo`（契约 + 校验 + 宿主 + fallback）、`internal/algo/plugins/{dispatch,plan,traffic,charge}` |
 | 文档 | `docs/algo/README.md` 及四篇算法分层说明 |
 | 结论 | `go vet ./...` 0 问题；`go test ./...` 全部通过；管制 P99 已回到 3ms 目标内；测试报告 ALG-001～ALG-013 全部处理 |
@@ -33,8 +33,8 @@
 | ALG-008 | P2 | `callWithRecover` 返回实际耗时，`OnDecision` 记录真实 `cost`（覆盖插件与 fallback） | `TestHostRecordsDecisionCost` |
 | ALG-009 | P2 | 管制分配优化：`grantSet` 内联锁授权集合、`slices.SortStableFunc` 替代反射排序、输出/锁缓冲预分配、移除中间 reasons map | `BenchmarkArbitrate2000Contenders`：2.9→1.2–1.5ms，9150→1064 allocs/op |
 | ALG-010 | P3 | `ValidatePlan` 校验 Reason Code 白名单 + `Reasons≥1`；`ValidateTraffic` 校验 Denial Reason 白名单；`ValidateCharging` 增加 CH-8 | `TestValidatePlanRejectsUnknownReasonAndEmpty`、`TestValidateTrafficRejectsUnknownDenialReason`、`TestChargingOutputValidateBounds` |
-| ALG-011 | P3 | 同站路径补 `Reasons`（契约 4.3 白名单内取 `road_class_preferred` 并写明“同站无需通行”）；校验要求 ≥1 条 | `TestFallbackPlanSameStation`、插件同站用例 |
-| ALG-012 | P3 | 说明项：未复制整图；10k 站点单层 8.76MB/op 为 A* 状态表 + 4 张索引 map 的合计，非单对象 >1MB；待架构确认 7.4 口径 | 基准复测数据见第 4 节 |
+| ALG-011 | P3 | **v1.2 对齐**：新增 `same_station` 原因码；同站返回单段零边 + `same_station`；`ValidatePlan` 实现 PH-10（≥1 条/白名单/同站必含、非全同不得含）；fallback 同口径 | `同站路径输出 same_station`、`全部途经点相同输出 same_station`、`TestFallbackPlanSameStation`、`TestValidatePlanPH10` |
+| ALG-012 | P3 | **v1.2 判定通过**：7.4 双层口径下单对象均 <1MiB、单次累计分配在预算内（路径 10k ≤12MiB、跨 3 层 ≤8MiB、管制 2000 ≤4MiB） | 第 4 节 `B/op` 实测 8.76/5.43/1.23MB |
 | ALG-013 | P4 | `maxExpansions` 从 `Params()` 移除改为内部常量；补 `DenialRetryAfter` 常量与白名单；fallback 派单改用 §8 公式且只用 `Meta.Now`；`PlanInput.Budget` 落地为子超时；充电批量 50ms 由宿主逐车调用（无批量接口） | `TestFallbackDispatchFormulaAndCap`、`TestLeaseCapSingleSource`、`TestValidateTrafficRejectsUnknownDenialReason` |
 
 ## 3. 静态检查与单元测试
@@ -63,7 +63,8 @@ ok  	github.com/qiuleping/RCS/internal/store
 - fallback：跨层分段（hall/inside 两种地图）、电梯缺失/不服务/故障、同站、封锁、管制 shared/exclusive/
   容量/TH-9、派单 §8 公式与前 20 截断、充电 CH-3/CH-8。
 - 派单：10 个契约夹具 + 平局确定性 + 参数完整性。
-- 路径：25 个用例（含电梯服务楼层不覆盖、全部不覆盖、Elevators 为空、单梯缺失等），逐例通过 `ValidatePlan`。
+- 路径：26 个用例（含电梯服务楼层不覆盖、全部不覆盖、Elevators 为空、单梯缺失、同站/全同多途经点
+  `same_station`、非全同含 `same_station` 反例），逐例通过 `ValidatePlan`（PH-1～PH-10）。
 - 管制：4 车环、对向单车道、路口四向、电梯容量 1、区域满、老化、超时回退、过期租约、TH-9 共享锁，逐例通过 `ValidateTraffic`。
 - 充电：15 个场景（含 `AllowInterrupt=false` 排队、CH-3/CH-8 反例），逐例通过 `ValidateCharging`。
 
@@ -122,8 +123,8 @@ go test ./internal/algo/plugins/... -run '^$' -bench . -benchtime=20x -benchmem
 
 ## 7. 遗留与说明
 
-- 契约 v1.1 已裁定全部 28 项缺口；实现侧未修改契约。ALG-011 的同站原因码建议在 v1.2 增补 `same_station`。
-- ALG-012：路径 10k 单层 8.76MB/op、跨 3 层 5.43MB/op 为“状态表 + 4 张索引 map”的合计，
-  未复制整图，也不是单个 >1MB 对象；请架构确认 7.4“单对象”口径后再决定是否进一步压缩。
+- 契约 v1.2 已裁定 G-29/G-30；实现侧未修改契约。同站原因码已按 v1.2 采用 `same_station`。
+- ALG-012 按 v1.2 双层口径判定通过：路径 10k 单层 8.76MB/op（预算 ≤12MiB）、跨 3 层 5.43MB/op
+  （≤8MiB）、管制 2000 竞争者 1.23MB/op（≤4MiB）；单个对象均 <1MiB，未复制整图。
 - 充电插件为单车接口（契约 6.2），50ms 批量窗口由宿主 `charge` 模块逐车循环实现。
 - `-race` 因环境无 cgo 未能执行；插件无包级可变状态，测试均为非并发调用。

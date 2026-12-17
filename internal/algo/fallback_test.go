@@ -143,8 +143,11 @@ func TestFallbackPlanSameStation(t *testing.T) {
 	if len(out.Segments) != 1 || len(out.Segments[0].Stations) != 1 {
 		t.Fatalf("同站应输出 1 段 1 站: %+v", out.Segments)
 	}
-	if len(out.Reasons) == 0 {
-		t.Fatal("Reasons 不得为空（契约 4.3）")
+	if len(out.Reasons) == 0 || out.Reasons[0].Code != PlanReasonSameStation {
+		t.Fatalf("PH-10：同站应返回 same_station 原因，实际 %+v", out.Reasons)
+	}
+	if len(out.ElevatorChoices) != 0 || out.TotalCost != 0 || out.LengthM != 0 || out.EtaSec != 0 {
+		t.Fatalf("同站路径不得有电梯/代价: %+v", out)
 	}
 	if err := ValidatePlan(in, out); err != nil {
 		t.Fatalf("同站降级路径未通过校验: %v", err)

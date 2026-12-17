@@ -43,6 +43,7 @@ const (
 	PlanReasonDetourCongestion   = "detour_congestion"
 	PlanReasonElevatorLowWait    = "elevator_low_wait"
 	PlanReasonNoPath             = "no_path"
+	PlanReasonSameStation        = "same_station"
 
 	ElevatorStateIdle     = "idle"
 	ElevatorStateRunning  = "running"
@@ -114,7 +115,7 @@ var validDenialReasons = map[string]bool{
 
 var validPlanReasons = map[string]bool{
 	PlanReasonRoadClassPreferred: true, PlanReasonDetourCongestion: true,
-	PlanReasonElevatorLowWait: true, PlanReasonNoPath: true,
+	PlanReasonElevatorLowWait: true, PlanReasonNoPath: true, PlanReasonSameStation: true,
 }
 
 // ValidPriority 判断优先级是否在 four-value 枚举内。
@@ -123,7 +124,7 @@ func ValidPriority(p string) bool { return validPriorities[p] }
 // ValidDenialReason 判断拒绝原因是否在契约 5.3 的 5 值枚举内。
 func ValidDenialReason(r string) bool { return validDenialReasons[r] }
 
-// ValidPlanReason 判断路径理由 code 是否在契约 4.3 的 4 值枚举内。
+// ValidPlanReason 判断路径理由 code 是否在契约 4.3 的 5 值白名单内（v1.2 起含 same_station）。
 func ValidPlanReason(code string) bool { return validPlanReasons[code] }
 
 // ValidChargeAction 判断充电动作是否在 5 值枚举内（CH-1）。

@@ -171,12 +171,19 @@ eta  = EstWaitSec + EstRideSec
 `ElevatorOption` 缺失或状态为 `fault/offline/disabled` 一律跳过（G-12）。这样可保证电梯分层服务、
 检修或两处数据不一致时不会选到“不服务目标楼层”的梯，避免输出被 PH-7 拒绝后降级。
 
-### 7.2 同站路径的可解释性（ALG-011）
+### 7.2 同站路径与 PH-10（契约 v1.2 / ALG-011）
 
-`Waypoints` 首尾相同（零位移）时仍输出一段一站路径，并保证 `Reasons ≥1`。契约 4.3 的 4 个合法
-code 中没有“同站/零位移”，实现取 `road_class_preferred` 并在 message 中显式写明“起点与终点相同，
-无需通行”；若后续契约补充 `same_station`，替换该 code 即可。`ValidatePlan` 对 `Reasons` 做
-“≥1 条 + code 白名单”校验。
+`Waypoints` 全部站点相同（含起点=终点）时，插件直接返回**单段零边**路径：
+`Stations=[S]`、`Edges=[]`、`Cost/EtaSec/LengthM=0`、`ElevatorChoices=[]`，并在 `Reasons` 中给出
+`same_station`（Message 例：“起点与终点相同，无需移动”）。非全同路径**不得**返回 `same_station`。
+
+`ValidatePlan` 的 PH-10 校验：
+
+1. `Reasons ≥1` 条，`Message` 非空；
+2. `Code` ∈ 契约 4.3 白名单 `road_class_preferred/detour_congestion/elevator_low_wait/no_path/same_station`；
+3. 全部途经点相同必须含 `same_station`；非全同含 `same_station` 判非法。
+
+内置 fallback 同口径（同样输出单段零边 + `same_station`），宿主对 fallback 也执行 `ValidatePlan`。
 
 ## 8. 失败与降级
 
@@ -184,7 +191,7 @@ code 中没有“同站/零位移”，实现取 `road_class_preferred` 并在 m
 
 ## 9. 测试与基准
 
-夹具覆盖：同层最短路、主干优先、拥堵绕行、封锁改道、全封锁、单向边、动态禁行车型、静态车型限制、跨层单梯、双梯择优、电梯故障切换、全部故障、**Elevators 为空 → 无可用电梯**、**单梯缺失改用另一部**、**唯一电梯缺失无解**、多途经点顺序、途经点超限、终点不存在、起点封锁、结果确定性、取消上下文、段汇总一致性、**Params 不含 cacheTTLSec**。每个成功输出均通过 `algo.ValidatePlan`（PH-1～PH-9）。
+夹具覆盖：同层最短路、主干优先、拥堵绕行、封锁改道、全封锁、单向边、动态禁行车型、静态车型限制、跨层单梯、双梯择优、电梯故障切换、全部故障、**Elevators 为空 → 无可用电梯**、**单梯缺失改用另一部**、**唯一电梯缺失无解**、多途经点顺序、途经点超限、终点不存在、起点封锁、结果确定性、取消上下文、段汇总一致性、**Params 不含 cacheTTLSec**。每个成功输出均通过 `algo.ValidatePlan`（PH-1～PH-10），并覆盖同站 `same_station`、全同多途经点、非全同含 `same_station` 三类 PH-10 反例。
 
 ## 10. 相关契约缺口（v1.1 已裁定）
 

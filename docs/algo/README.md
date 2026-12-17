@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 上游契约 | `algorithm-contracts.md`（RCS-ALG-CT-001 **v1.1**，第 10 章裁定表） |
+| 上游契约 | `algorithm-contracts.md`（RCS-ALG-CT-001 **v1.2**，第 10 章裁定表） |
 | 上游需求 | REQ-ALG-001/003、REQ-SCH-001/002/003/004/005/006、REQ-CHG-001/002、REQ-NFR-002 |
 | 代码位置 | `internal/algo`（公共契约/校验）、`internal/algo/plugins/<kind>/<name>`（四类插件） |
 | 技术栈 | Golang 1.25，零第三方依赖 |
-| 状态 | 四个算法已实现，`go test ./...`、`go vet ./...` 全绿；v1.1 需改两项（G-12、G-10）与可选清理（G-17）已完成 |
+| 状态 | 四个算法已实现，`go test ./...`、`go vet ./...` 全绿；v1.1 需改两项（G-12、G-10）与可选清理（G-17）已完成；v1.2 的 G-30（ALG-011）已对齐，G-29（ALG-012）实测判定通过 |
 
 本文档索引：
 
@@ -29,7 +29,7 @@ internal/algo/                         公共契约层（与契约 2.1～2.5 一
 ├── errors.go                           NoPathError / InvalidOutputError
 ├── params.go                           参数读取工具（int/float/bool/string）
 ├── validate_dispatch.go                宿主校验 DH-1～DH-4
-├── validate_plan.go                    宿主校验 PH-1～PH-9
+├── validate_plan.go                    宿主校验 PH-1～PH-10
 ├── validate_traffic.go                 宿主校验 TH-1～TH-8（TH-4 不可校验，见缺口）
 └── validate_charging.go                宿主校验 CH-1～CH-7（CH-7 跨车，宿主保证）
 internal/algo/plugins/
@@ -120,6 +120,10 @@ go test ./... -run '^$' -bench . -benchtime=20x
 | G-28 | 6.4 CH-3 | 已充至目标时不存在满足 `(current,100]` 的充电动作 | 返回 `wait` 等待宿主结束会话 |
 
 > 上述 G-01～G-28 已由架构师在契约 v1.1 第 10 章逐项裁定：26 项接受实现口径，G-12/G-10 按裁定修改（已完成），G-17 常量为可选清理（已完成）。
+>
+> v1.2 追加：G-29（ALG-012）7.4 拆为“单对象 ≤1MiB + 单次累计预算”，实测 8.76/5.43/2.18MB
+> 均判定通过；G-30（ALG-011）新增 `same_station` 原因码与 PH-10，已对齐（单段零边 + 同站必含、
+> 非全同不得含）。
 
 ## 6. 变更记录
 
@@ -127,3 +131,4 @@ go test ./... -run '^$' -bench . -benchtime=20x
 | --- | --- | --- |
 | v1.0 | 2026-12-17 | 首版：四类算法 Go 实现、单元测试/夹具/基准、分层说明与契约缺口清单 |
 | v1.1 | 2026-12-17 | 对齐契约 v1.1 裁定：G-12 电梯缺失=不可用（跳过 + 无可用电梯无解 + 兜底仅补 0 值）、G-10 移除 `cacheTTLSec`、G-17 删除 `oneway_conflict` 常量；新增 4 个路径夹具与 1 个参数快照断言 |
+| v1.2 | 2026-12-17 | 对齐契约 v1.2：新增 `same_station` 原因码与 PH-10（Reasons ≥1/白名单/同站必含、非全同不得含），同站返回单段零边；ALG-012 按“单对象 ≤1MiB + 累计预算”判定通过 |

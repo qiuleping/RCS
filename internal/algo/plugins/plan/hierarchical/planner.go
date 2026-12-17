@@ -80,6 +80,35 @@ func (p *Plugin) Plan(ctx context.Context, in *algo.PlanInput) (*algo.PlanOutput
 	maxDetour := algo.FloatParam(in.Params, "maxDetourRatio", defMaxDetourRatio)
 	maxExpand := defMaxExpansions
 
+	// 契约 v1.2 / PH-10：全部途经点相同（含起点=终点）时返回单段零边路径，
+	// 并给出 same_station 原因，不得落库空 Reasons。
+	if allSameStations(in.Waypoints) {
+		start := in.Waypoints[0].Station
+		floor := start.FloorID
+		if floor == 0 {
+			if ref, ok := in.Graph.Station(start.StationID); ok {
+				floor = ref.FloorID
+			}
+		}
+		return &algo.PlanOutput{
+			Segments: []algo.PlanSegment{{
+				FloorID: floor, Stations: []string{start.StationID}, Edges: []string{},
+			}},
+			ElevatorChoices: []algo.ElevatorChoice{},
+			Reasons: []algo.DecisionReason{{
+				Code:    algo.PlanReasonSameStation,
+				Message: "起点与终点相同，无需移动",
+			}},
+			Meta: map[string]any{
+				"algorithm":  "hierarchical_astar",
+				"legs":       0,
+				"expanded":   0,
+				"mapVersion": in.Meta.MapVersion,
+				"maxDetour":  maxDetour,
+			},
+		}, nil
+	}
+
 	cm := costModel{
 		w:        w,
 		typeCode: in.Vehicle.TypeCode,
@@ -381,6 +410,20 @@ func containsInt(list []int, v int) bool {
 		}
 	}
 	return false
+}
+
+// allSameStations 判断全部途经点是否为同一站点（契约 4.3 same_station 条件）。
+func allSameStations(wps []algo.Waypoint) bool {
+	if len(wps) == 0 {
+		return false
+	}
+	id := wps[0].Station.StationID
+	for _, wp := range wps[1:] {
+		if wp.Station.StationID != id {
+			return false
+		}
+	}
+	return true
 }
 
 func appendReason(list []algo.DecisionReason, r algo.DecisionReason) []algo.DecisionReason {
